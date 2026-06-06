@@ -12,17 +12,15 @@ CURSOR_WORKFLOW_CODEX_THREAD_ID=<your-codex-thread-uuid>
 Find the thread ID in Codex Desktop (thread details) or in
 `~/.codex/sessions/**/rollout-*.jsonl` filename.
 
-Manual sync if needed:
+Manual one-time setup (required once per machine):
 
 ```bash
-.codex-workflow/workflow automation-sync pickup-platform --wake-minutes 5
-.codex-workflow/workflow automation-resume pickup-platform
+.codex-workflow/workflow install-codex-automation pickup-platform
 ```
 
-This writes `~/.codex/automations/pickup-platform-automation/automation.toml`
-with `status=ACTIVE`, `rrule=FREQ=MINUTELY;INTERVAL=2|5`, and the heartbeat prompt.
-
-Codex Desktop picks up the file and schedules the next wake automatically.
+This symlinks `~/.codex/automations/pickup-platform-automation` to
+`.codex-workflow/codex-automation/` inside the project. Codex sandbox can write
+the project copy; Codex Desktop reads the symlink in `~/.codex/automations/`.
 
 ## Heartbeat prompt (also embedded in automation.toml)
 

@@ -1717,21 +1717,75 @@ def codex_automation_prompt(workflow_id: str) -> str:
     )
 
 
+def codex_automation_project_dir() -> Path:
+    return WORKFLOW_HOME / "codex-automation"
+
+
+def codex_automation_project_path() -> Path:
+    return codex_automation_project_dir() / "automation.toml"
+
+
+def codex_automation_global_dir(automation_id: str) -> Path:
+    return CODEX_HOME / "automations" / automation_id
+
+
+def codex_automation_global_path(automation_id: str) -> Path:
+    return codex_automation_global_dir(automation_id) / "automation.toml"
+
+
+def write_codex_automation_file(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(content, encoding="utf-8")
+    temporary.replace(path)
+
+
 def read_codex_automation_meta(automation_id: str) -> dict[str, Any]:
-    path = CODEX_HOME / "automations" / automation_id / "automation.toml"
-    if not path.is_file():
-        return {}
-    text = path.read_text(encoding="utf-8")
-    meta: dict[str, Any] = {}
-    for key in ("created_at", "updated_at"):
-        match = re.search(rf"^{key} = (\d+)\s*$", text, re.MULTILINE)
-        if match:
-            meta[key] = int(match.group(1))
-    for key in ("status", "rrule", "target_thread_id"):
-        match = re.search(rf'^{key} = "([^"]*)"', text, re.MULTILINE)
-        if match:
-            meta[key] = match.group(1)
-    return meta
+    for path in (
+        codex_automation_project_path(),
+        codex_automation_global_path(automation_id),
+    ):
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        meta: dict[str, Any] = {"path": str(path)}
+        for key in ("created_at", "updated_at"):
+            match = re.search(rf"^{key} = (\d+)\s*$", text, re.MULTILINE)
+            if match:
+                meta[key] = int(match.group(1))
+        for key in ("status", "rrule", "target_thread_id"):
+            match = re.search(rf'^{key} = "([^"]*)"', text, re.MULTILINE)
+            if match:
+                meta[key] = match.group(1)
+        return meta
+    return {}
+
+
+def build_codex_automation_toml(
+    *,
+    automation_id: str,
+    workflow_id: str,
+    status: str,
+    rrule: str,
+    thread_id: str,
+    created_at: int,
+    updated_at: int,
+) -> str:
+    prompt = codex_automation_prompt(workflow_id)
+    return (
+        "version = 1\n"
+        f'id = "{automation_id}"\n'
+        'kind = "heartbeat"\n'
+        f'name = "{workflow_id} workflow"\n'
+        'prompt = """\n'
+        f"{prompt}\n"
+        '"""\n'
+        f'status = "{status}"\n'
+        f'rrule = "{rrule}"\n'
+        f'target_thread_id = "{thread_id}"\n'
+        f"created_at = {created_at}\n"
+        f"updated_at = {updated_at}\n"
+    )
 
 
 def sync_codex_automation(
@@ -1759,46 +1813,67 @@ def sync_codex_automation(
         )
         return None
 
-    directory = CODEX_HOME / "automations" / automation_id
-    directory.mkdir(parents=True, exist_ok=True)
-    toml_path = directory / "automation.toml"
     existing = read_codex_automation_meta(automation_id)
     created_at = existing.get("created_at") or int(time.time() * 1000)
     updated_at = int(time.time() * 1000)
     paused = automation.get("paused") or automation.get("stage") == "phase_done"
     status = "ACTIVE" if active and not paused else "PAUSED"
     rrule = f"FREQ=MINUTELY;INTERVAL={minutes}"
-    prompt = codex_automation_prompt(workflow_id)
-
-    toml_content = (
-        "version = 1\n"
-        f'id = "{automation_id}"\n'
-        'kind = "heartbeat"\n'
-        f'name = "{workflow_id} workflow"\n'
-        'prompt = """\n'
-        f"{prompt}\n"
-        '"""\n'
-        f'status = "{status}"\n'
-        f'rrule = "{rrule}"\n'
-        f'target_thread_id = "{thread_id}"\n'
-        f"created_at = {created_at}\n"
-        f"updated_at = {updated_at}\n"
+    toml_content = build_codex_automation_toml(
+        automation_id=automation_id,
+        workflow_id=workflow_id,
+        status=status,
+        rrule=rrule,
+        thread_id=thread_id,
+        created_at=created_at,
+        updated_at=updated_at,
     )
-    temporary = toml_path.with_suffix(".toml.tmp")
-    temporary.write_text(toml_content, encoding="utf-8")
-    temporary.replace(toml_path)
+
+    project_path = codex_automation_project_path()
+    global_path = codex_automation_global_path(automation_id)
+    global_error: str | None = None
+
+    try:
+        write_codex_automation_file(project_path, toml_content)
+    except OSError as exc:
+        automation["codex_sync_error"] = f"project automation write failed: {exc}"
+        save_state(state)
+        print(
+            f"WORKFLOW_EVENT codex_automation_failed error={exc}",
+            file=sys.stderr,
+        )
+        return None
+
+    try:
+        write_codex_automation_file(global_path, toml_content)
+    except OSError as exc:
+        global_error = str(exc)
+        print(
+            "WORKFLOW_EVENT codex_automation_global_skipped "
+            f"error={global_error}",
+            file=sys.stderr,
+        )
 
     automation["codex_automation_id"] = automation_id
     automation["codex_automation_status"] = status
     automation["codex_automation_rrule"] = rrule
-    automation["codex_automation_path"] = str(toml_path)
+    automation["codex_automation_path"] = str(project_path)
+    automation["codex_automation_global_path"] = str(global_path)
     automation["codex_automation_synced_at"] = now_iso()
-    automation.pop("codex_sync_error", None)
+    if global_error:
+        automation["codex_sync_error"] = (
+            f"global ~/.codex sync skipped: {global_error}. "
+            f"Run: workflow install-codex-automation {workflow_id}"
+        )
+    else:
+        automation.pop("codex_sync_error", None)
     save_state(state)
 
     result = {
         "automation_id": automation_id,
-        "path": str(toml_path),
+        "path": str(project_path),
+        "global_path": str(global_path),
+        "global_synced": global_error is None,
         "status": status,
         "rrule": rrule,
         "interval_minutes": minutes,
@@ -1806,9 +1881,38 @@ def sync_codex_automation(
     }
     print(
         "WORKFLOW_EVENT codex_automation_synced "
-        f"id={automation_id} status={status} interval={minutes}"
+        f"id={automation_id} status={status} interval={minutes} "
+        f"global_synced={result['global_synced']}"
     )
     return result
+
+
+def command_install_codex_automation(args: argparse.Namespace) -> None:
+    state = load_state(args.workflow_id)
+    automation_id = codex_automation_id(state["workflow_id"])
+    project_dir = codex_automation_project_dir()
+    global_dir = codex_automation_global_dir(automation_id)
+    project_dir.mkdir(parents=True, exist_ok=True)
+
+    if global_dir.exists() or global_dir.is_symlink():
+        if global_dir.is_symlink():
+            print(f"WORKFLOW_EVENT codex_automation_link_exists path={global_dir}")
+            return
+        die(
+            f"global automation path already exists and is not a symlink: {global_dir}"
+        )
+
+    global_dir.parent.mkdir(parents=True, exist_ok=True)
+    global_dir.symlink_to(project_dir, target_is_directory=True)
+    sync_codex_automation(
+        state,
+        active=not state.get("automation", {}).get("paused", False),
+        interval_minutes=state.get("automation", {}).get("wake_interval_minutes", 2),
+    )
+    print(
+        f"WORKFLOW_EVENT codex_automation_installed link={global_dir} "
+        f"target={project_dir}"
+    )
 
 
 def schedule_automation_wake_and_sync(
@@ -2142,7 +2246,8 @@ def handle_automation_tick(state: dict[str, Any]) -> dict[str, Any]:
     phase = get_phase(state, phase_id)
     if cursor_job_active(phase):
         minutes = automation.get("wake_interval_minutes", 2)
-        schedule_automation_wake_and_sync(state, automation, minutes)
+        schedule_automation_wake(automation, minutes)
+        save_state(state)
         return {
             "action": "SLEEP",
             "reason": "cursor_job_active",
@@ -2157,7 +2262,8 @@ def handle_automation_tick(state: dict[str, Any]) -> dict[str, Any]:
     if stage == "review_plan":
         if phase["status"] in {"planning", "plan_revising"}:
             automation["stage"] = "wait_cursor_plan"
-            schedule_automation_wake_and_sync(state, automation, 2)
+            schedule_automation_wake(automation, 2)
+            save_state(state)
             return {
                 "action": "SLEEP",
                 "reason": "cursor_planning",
@@ -2187,7 +2293,8 @@ def handle_automation_tick(state: dict[str, Any]) -> dict[str, Any]:
             stage = "cooldown_after_approve"
         else:
             automation["stage"] = "wait_cursor_plan"
-            schedule_automation_wake_and_sync(state, automation, 2)
+            schedule_automation_wake(automation, 2)
+            save_state(state)
             return {
                 "action": "SLEEP",
                 "reason": "waiting_for_plan",
@@ -2214,7 +2321,8 @@ def handle_automation_tick(state: dict[str, Any]) -> dict[str, Any]:
 
     if stage == "wait_cursor_plan":
         if phase["status"] in {"planning", "plan_revising"}:
-            schedule_automation_wake_and_sync(state, automation, 2)
+            schedule_automation_wake(automation, 2)
+            save_state(state)
             return {
                 "action": "SLEEP",
                 "reason": "cursor_planning",
@@ -2240,7 +2348,8 @@ def handle_automation_tick(state: dict[str, Any]) -> dict[str, Any]:
                     "cooldown_after_approve with wake-minutes 2, then STOP."
                 ),
             )
-        schedule_automation_wake_and_sync(state, automation, 2)
+        schedule_automation_wake(automation, 2)
+        save_state(state)
         return {
             "action": "SLEEP",
             "reason": "waiting_for_plan",
@@ -2260,7 +2369,8 @@ def handle_automation_tick(state: dict[str, Any]) -> dict[str, Any]:
 
     if stage == "wait_cursor_implement":
         if phase["status"] == "implementing":
-            schedule_automation_wake_and_sync(state, automation, 5)
+            schedule_automation_wake(automation, 5)
+            save_state(state)
             return {
                 "action": "SLEEP",
                 "reason": "cursor_implementing",
@@ -2286,7 +2396,8 @@ def handle_automation_tick(state: dict[str, Any]) -> dict[str, Any]:
                     "--summary (Russian). STOP immediately after phase-ready."
                 ),
             )
-        schedule_automation_wake_and_sync(state, automation, 5)
+        schedule_automation_wake(automation, 5)
+        save_state(state)
         return {
             "action": "SLEEP",
             "reason": "waiting_for_implementation",
@@ -2313,7 +2424,8 @@ def handle_automation_tick(state: dict[str, Any]) -> dict[str, Any]:
                 ),
             )
         automation["stage"] = "wait_cursor_implement"
-        schedule_automation_wake_and_sync(state, automation, 5)
+        schedule_automation_wake(automation, 5)
+        save_state(state)
         return {
             "action": "SLEEP",
             "reason": "implementation_not_ready",
@@ -2327,7 +2439,8 @@ def handle_automation_tick(state: dict[str, Any]) -> dict[str, Any]:
 
     if stage == "wait_cursor_fix":
         if phase["status"] == "implementation_fixing":
-            schedule_automation_wake_and_sync(state, automation, 5)
+            schedule_automation_wake(automation, 5)
+            save_state(state)
             return {
                 "action": "SLEEP",
                 "reason": "cursor_fixing",
@@ -2353,7 +2466,8 @@ def handle_automation_tick(state: dict[str, Any]) -> dict[str, Any]:
                     "--summary (Russian). STOP immediately after phase-ready."
                 ),
             )
-        schedule_automation_wake_and_sync(state, automation, 5)
+        schedule_automation_wake(automation, 5)
+        save_state(state)
         return {
             "action": "SLEEP",
             "reason": "waiting_for_fix",
@@ -2696,6 +2810,10 @@ def build_parser() -> argparse.ArgumentParser:
     sync.add_argument("workflow_id")
     sync.add_argument("--wake-minutes", type=int)
     sync.set_defaults(func=command_automation_sync)
+
+    install = sub.add_parser("install-codex-automation")
+    install.add_argument("workflow_id")
+    install.set_defaults(func=command_install_codex_automation)
 
     notify = sub.add_parser("notify-summary")
     notify.add_argument("workflow_id")
