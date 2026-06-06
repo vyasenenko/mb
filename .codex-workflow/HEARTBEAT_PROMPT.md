@@ -13,39 +13,42 @@ Workflow CLI:
 STEP 1 — run exactly one command first:
 automation-tick pickup-platform
 
-STEP 2 — interpret JSON and STOP immediately unless CODEX_TASK is returned:
+STEP 2 — read JSON and obey stop_immediately:
 
-- NO_OP or SLEEP → reply only "sleep" and end generation. Do not read files.
-- DISPATCHED → reply only "dispatched" and end generation.
-- CODEX_TASK → perform exactly ONE task below, then end generation.
+- NO_OP, SLEEP, DISPATCHED → reply ONLY "sleep" or "dispatched" and END generation.
+  Do NOT wait for Cursor. Do NOT read files. Do NOT run more commands.
+  Waiting happens via the next automation wake (2–5 min), not in this session.
+
+- CODEX_TASK → perform exactly ONE task below, then END generation.
+
+Background rule:
+Commands fix, revise-plan, phase-plan, implement return in ~1 second with
+BACKGROUND=true. Cursor runs in a separate process. NEVER poll or wait for completion.
+
+Telegram:
+Python sends summaries automatically on dispatch and stage changes.
+Optional: notify-summary for extra detail after your review decision.
 
 CODEX_TASK rules (one task per wake, never chain):
 
 bootstrap:
 - Verify master plan exists.
-- If phase planning not started, run phase-plan for the first phase.
-- notify-summary with a short Russian summary (stage, what was dispatched, next step).
+- If phase planning not started, run phase-plan for the active phase.
 - automation-advance --stage wait_cursor_plan --wake-minutes 2
 - STOP
 
 review_plan:
 - Read only read_paths from the tick payload.
 - Score plan 0–10.
-- If < 10: revise-plan with concrete feedback → notify-summary (Russian) →
-  automation-advance --stage wait_cursor_plan --wake-minutes 2 → STOP
-- If 10: approve-plan → notify-summary (Russian) →
-  automation-advance --stage cooldown_after_approve --wake-minutes 2 → STOP
+- If < 10: revise-plan ... --advance-stage wait_cursor_plan --wake-minutes 2 → STOP
+- If 10: approve-plan → automation-advance --stage cooldown_after_approve --wake-minutes 2 → STOP
 
 review_implement:
 - Read only read_paths and diff_paths from the tick payload.
 - Score implementation 0–10 against threshold in payload.
-- If < threshold: fix with concrete feedback → notify-summary (Russian) →
-  automation-advance --stage wait_cursor_fix --wake-minutes 5 → STOP
+- If < threshold: fix ... --advance-stage wait_cursor_fix --wake-minutes 5 → STOP
 - If >= threshold: phase-ready --score X --summary "..." (Russian, no commit) → STOP
 - After phase-ready, tell the user to PAUSE this thread automation in Codex UI.
-
-Telegram summaries (mandatory before STOP on dispatch/review):
-notify-summary pickup-platform PHASE_ID "короткий summary: стадия, что сделано, что сейчас, следующий шаг"
 
 Hard limits:
 - Never approve-plan and implement in the same wake.
