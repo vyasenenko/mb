@@ -1,0 +1,26 @@
+{
+  "name": "dev-local",
+  "description": "Local development defaults: sync .env, enable dev auth, set a dev Postgres password.",
+  "targets": [
+    {
+      "sync": {
+        "example": ".env.example",
+        "env": ".env",
+        "create": true
+      }
+    },
+    {
+      "file": ".env",
+      "format": "dotenv",
+      "create": true,
+      "keys": {
+        "APP_ENVIRONMENT": "development",
+        "DEV_AUTH_ENABLED": "true",
+        "POSTGRES_PASSWORD": "devpassword",
+        "POSTGRES_HOST": "localhost",
+        "S3_ENDPOINT_URL": "http://minio:9000",
+        "NEXT_PUBLIC_API_URL": "http://localhost:8000"
+      }
+    }
+  ]
+}
