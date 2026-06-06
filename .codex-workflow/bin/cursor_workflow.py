@@ -27,7 +27,42 @@ PLAN_REVIEW = "plan_pending_review"
 PLAN_APPROVED = "plan_approved"
 IMPLEMENTATION_REVIEW = "implementation_pending_review"
 USER_TEST = "phase_committed_pending_user_test"
+PHASE_READY = "phase_ready_for_user"
 COMPLETED = "completed"
+
+SCHEMA_VERSION = 4
+
+AUTOMATION_STAGES = frozenset(
+    {
+        "bootstrap",
+        "wait_cursor_plan",
+        "review_plan",
+        "cooldown_after_approve",
+        "start_implement",
+        "wait_cursor_implement",
+        "review_implement",
+        "wait_cursor_fix",
+        "phase_done",
+    }
+)
+
+CURSOR_RUNNING_STATUSES = frozenset(
+    {
+        "planning",
+        "plan_revising",
+        "implementing",
+        "implementation_fixing",
+        "answering_question",
+    }
+)
+
+# Actionable workflow events get rich summaries from Codex via notify-summary.
+EVENTS_WITHOUT_AUTO_NOTIFY = frozenset(
+    {
+        "phase_plan_ready",
+        "implementation_ready_for_review",
+    }
+)
 
 
 def now() -> datetime:
@@ -471,7 +506,7 @@ def emit_event(
         encoding="utf-8",
     )
     temporary.replace(target)
-    if notify:
+    if notify and event_type not in EVENTS_WITHOUT_AUTO_NOTIFY:
         notify_telegram(event_message(event))
     return event
 
@@ -577,7 +612,7 @@ Rules:
 - do not commit, push, reset, checkout or delete unrelated files;
 - finish with changed files, behavior, tests, failures and remaining risks.
 
-The Codex tech lead will review and commit accepted work.
+The Codex tech lead will review accepted work and mark the phase ready.
 {question_protocol()}"""
 
 
@@ -1008,7 +1043,7 @@ def command_init(args: argparse.Namespace) -> None:
 
     branch = current_branch()
     state = {
-        "schema_version": 3,
+        "schema_version": SCHEMA_VERSION,
         "workflow_id": workflow_id,
         "master_plan": relative_master,
         "branch": branch,
@@ -1020,6 +1055,7 @@ def command_init(args: argparse.Namespace) -> None:
         "created_at": now_iso(),
         "updated_at": now_iso(),
         "phases": {},
+        "automation": default_automation(None, None),
     }
     save_state(state)
     emit_event(state, "workflow_initialized", actionable=False)
@@ -1170,6 +1206,13 @@ def command_status(args: argparse.Namespace) -> None:
     print(f"worktree: {state['worktree']}")
     print(f"mode:     {state['mode']}")
     print(f"status:   {state['status']}")
+    automation = state.get("automation")
+    if automation:
+        print(
+            f"automation: stage={automation.get('stage')} "
+            f"paused={automation.get('paused')} "
+            f"wake={automation.get('next_wake_at')}"
+        )
     if not state.get("phases"):
         print("phases:   none")
         return
@@ -1465,6 +1508,583 @@ def command_project_info(_: argparse.Namespace) -> None:
     print(f"policy={POLICY_PATH}")
 
 
+def parse_iso_datetime(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def default_automation(
+    state: dict[str, Any] | None, phase_id: str | None
+) -> dict[str, Any]:
+    automation: dict[str, Any] = {
+        "enabled": True,
+        "paused": False,
+        "stage": "bootstrap",
+        "active_phase_id": phase_id,
+        "next_wake_at": now_iso(),
+        "wake_interval_minutes": 2,
+        "impl_quality_threshold": 9.5,
+        "last_score": None,
+        "last_summary": None,
+        "last_action_at": None,
+        "pause_reason": None,
+    }
+    if state and phase_id:
+        automation["stage"] = infer_automation_stage(state, phase_id)
+        if automation["stage"] in {
+            "wait_cursor_implement",
+            "review_implement",
+            "wait_cursor_fix",
+        }:
+            automation["wake_interval_minutes"] = 5
+    return automation
+
+
+def ensure_automation(state: dict[str, Any]) -> dict[str, Any]:
+    automation = state.get("automation")
+    if not automation:
+        phase_ids = sorted(state.get("phases", {}))
+        phase_id = phase_ids[0] if phase_ids else None
+        automation = default_automation(state, phase_id)
+        state["automation"] = automation
+        save_state(state)
+    return automation
+
+
+def infer_automation_stage(state: dict[str, Any], phase_id: str) -> str:
+    phase = get_phase(state, phase_id)
+    status = phase["status"]
+    if status in {"created", "plan_failed"}:
+        return "bootstrap"
+    if status in {"planning", "plan_revising"}:
+        return "wait_cursor_plan"
+    if status == PLAN_REVIEW:
+        return "review_plan"
+    if status == PLAN_APPROVED:
+        return "start_implement"
+    if status == "implementing":
+        return "wait_cursor_implement"
+    if status == IMPLEMENTATION_REVIEW:
+        return "review_implement"
+    if status == "implementation_fixing":
+        return "wait_cursor_fix"
+    if status in {PHASE_READY, USER_TEST, COMPLETED}:
+        return "phase_done"
+    return "bootstrap"
+
+
+def schedule_automation_wake(
+    automation: dict[str, Any], minutes: int, *, stage: str | None = None
+) -> None:
+    if stage:
+        automation["stage"] = stage
+    automation["wake_interval_minutes"] = minutes
+    automation["next_wake_at"] = (now() + timedelta(minutes=minutes)).isoformat()
+    automation["last_action_at"] = now_iso()
+
+
+def automation_should_sleep(automation: dict[str, Any]) -> bool:
+    wake_at = automation.get("next_wake_at")
+    if not wake_at:
+        return False
+    return now() < parse_iso_datetime(wake_at)
+
+
+def cursor_job_active(phase: dict[str, Any]) -> bool:
+    return (
+        phase.get("status") in CURSOR_RUNNING_STATUSES
+        or bool(phase.get("active_job"))
+    )
+
+
+def git_diff_stat(worktree: Path) -> str:
+    result = run(["git", "diff", "--stat", "HEAD"], cwd=worktree, check=False)
+    stat = result.stdout.strip()
+    if stat:
+        return stat
+    untracked = run(
+        ["git", "ls-files", "--others", "--exclude-standard"],
+        cwd=worktree,
+        check=False,
+    ).stdout.strip()
+    if untracked:
+        return f"{len(untracked.splitlines())} untracked file(s)"
+    return "(no changes)"
+
+
+def git_diff_paths(worktree: Path) -> list[str]:
+    changed = run(["git", "diff", "--name-only", "HEAD"], cwd=worktree, check=False)
+    paths = [line.strip() for line in changed.stdout.splitlines() if line.strip()]
+    untracked = run(
+        ["git", "ls-files", "--others", "--exclude-standard"],
+        cwd=worktree,
+        check=False,
+    )
+    paths.extend(line.strip() for line in untracked.stdout.splitlines() if line.strip())
+    return sorted(set(paths))
+
+
+def format_summary_message(
+    state: dict[str, Any],
+    phase_id: str,
+    body: str,
+    *,
+    footer: str = "",
+) -> str:
+    phase = get_phase(state, phase_id)
+    title = state["workflow_id"].replace("-", " ").title()
+    lines = [f"{title} · {phase_id}", "", body.strip()]
+    if footer:
+        lines.extend(["", footer.strip()])
+    lines.extend(
+        [
+            "",
+            "---",
+            (
+                f"workflow: {state['workflow_id']} | "
+                f"{phase['status']} | plan r{phase.get('plan_revision', 0)} "
+                f"| impl r{phase.get('implementation_revision', 0)}"
+            ),
+        ]
+    )
+    return "\n".join(lines)
+
+
+def tick_response(payload: dict[str, Any]) -> None:
+    print(json.dumps(payload, ensure_ascii=False))
+
+
+def build_codex_task(
+    state: dict[str, Any],
+    phase_id: str | None,
+    task: str,
+    *,
+    instructions: str,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "action": "CODEX_TASK",
+        "task": task,
+        "workflow_id": state["workflow_id"],
+        "phase_id": phase_id,
+        "instructions": instructions,
+    }
+    if phase_id and phase_id in state.get("phases", {}):
+        phase = get_phase(state, phase_id)
+        payload["phase_status"] = phase["status"]
+        payload["phase_title"] = phase["title"]
+        payload["plan_revision"] = phase.get("plan_revision", 0)
+        payload["impl_revision"] = phase.get("implementation_revision", 0)
+    if task in {"review_plan", "review_implement", "bootstrap"}:
+        read_paths: list[str] = []
+        if phase_id and phase_id in state.get("phases", {}):
+            phase = get_phase(state, phase_id)
+            if phase.get("plan_file"):
+                read_paths.append(phase["plan_file"])
+        if task == "bootstrap" or not read_paths:
+            read_paths.append(state["master_plan"])
+        payload["read_paths"] = read_paths
+    if task == "review_implement" and phase_id:
+        worktree = workspace(state)
+        payload["diff_stat"] = git_diff_stat(worktree)
+        payload["diff_paths"] = git_diff_paths(worktree)
+        automation = ensure_automation(state)
+        payload["threshold"] = automation.get("impl_quality_threshold", 9.5)
+    if extra:
+        payload.update(extra)
+    return payload
+
+
+def dispatch_start_implement(state: dict[str, Any], phase_id: str) -> dict[str, Any]:
+    phase = get_phase(state, phase_id)
+    if phase["status"] != PLAN_APPROVED:
+        die(f"implement requires {PLAN_APPROVED}, got {phase['status']}")
+    if not (workspace(state) / phase["plan_file"]).is_file():
+        die(f"phase plan is missing: {phase['plan_file']}")
+    start_background_job(state, phase_id, "implement")
+    automation = ensure_automation(state)
+    schedule_automation_wake(automation, 5, stage="wait_cursor_implement")
+    save_state(state)
+    return {
+        "action": "DISPATCHED",
+        "command": "implement",
+        "workflow_id": state["workflow_id"],
+        "phase_id": phase_id,
+        "next_wake_minutes": 5,
+        "stage": automation["stage"],
+    }
+
+
+def handle_automation_tick(state: dict[str, Any]) -> dict[str, Any]:
+    automation = ensure_automation(state)
+    if not automation.get("enabled", True):
+        return {"action": "NO_OP", "reason": "automation_disabled"}
+    if automation.get("paused"):
+        return {
+            "action": "NO_OP",
+            "reason": "paused",
+            "pause_reason": automation.get("pause_reason"),
+        }
+
+    stage = automation.get("stage", "bootstrap")
+    if stage == "phase_done":
+        return {"action": "NO_OP", "reason": "phase_done"}
+
+    if automation_should_sleep(automation):
+        return {
+            "action": "SLEEP",
+            "reason": "waiting_for_schedule",
+            "wake_at": automation.get("next_wake_at"),
+            "stage": stage,
+        }
+
+    phase_id = automation.get("active_phase_id")
+    if not phase_id:
+        if not state.get("phases"):
+            return build_codex_task(
+                state,
+                None,
+                "bootstrap",
+                instructions=(
+                    "Verify the master plan exists in the checkout. Start the first "
+                    "phase with phase-plan if needed. Call notify-summary with a short "
+                    "Russian summary, then automation-advance to wait_cursor_plan "
+                    "with wake-minutes 2. STOP immediately after dispatch."
+                ),
+            )
+        phase_id = sorted(state["phases"])[0]
+        automation["active_phase_id"] = phase_id
+        save_state(state)
+
+    phase = get_phase(state, phase_id)
+    if cursor_job_active(phase):
+        minutes = automation.get("wake_interval_minutes", 2)
+        schedule_automation_wake(automation, minutes)
+        save_state(state)
+        return {
+            "action": "SLEEP",
+            "reason": "cursor_job_active",
+            "phase_status": phase["status"],
+            "wake_at": automation["next_wake_at"],
+        }
+
+    if stage == "bootstrap":
+        return build_codex_task(
+            state,
+            phase_id,
+            "bootstrap",
+            instructions=(
+                "Verify the master plan exists. If phase planning has not started, "
+                "run phase-plan. Call notify-summary with a short Russian summary, "
+                "then automation-advance --stage wait_cursor_plan --wake-minutes 2. "
+                "STOP immediately after dispatch."
+            ),
+        )
+
+    if stage == "wait_cursor_plan":
+        if phase["status"] in {"planning", "plan_revising"}:
+            schedule_automation_wake(automation, 2)
+            save_state(state)
+            return {
+                "action": "SLEEP",
+                "reason": "cursor_planning",
+                "wake_at": automation["next_wake_at"],
+            }
+        if phase["status"] == PLAN_REVIEW:
+            automation["stage"] = "review_plan"
+            save_state(state)
+            return build_codex_task(
+                state,
+                phase_id,
+                "review_plan",
+                instructions=(
+                    "Read only read_paths. Score the plan 0-10. If < 10, run revise-plan "
+                    "with concrete feedback, notify-summary (Russian), automation-advance "
+                    "to wait_cursor_plan with wake-minutes 2, then STOP. If 10, run "
+                    "approve-plan, notify-summary, automation-advance to "
+                    "cooldown_after_approve with wake-minutes 2, then STOP."
+                ),
+            )
+        schedule_automation_wake(automation, 2)
+        save_state(state)
+        return {
+            "action": "SLEEP",
+            "reason": "waiting_for_plan",
+            "phase_status": phase["status"],
+            "wake_at": automation["next_wake_at"],
+        }
+
+    if stage == "cooldown_after_approve":
+        return dispatch_start_implement(state, phase_id)
+
+    if stage == "start_implement":
+        return dispatch_start_implement(state, phase_id)
+
+    if stage == "wait_cursor_implement":
+        if phase["status"] == "implementing":
+            schedule_automation_wake(automation, 5)
+            save_state(state)
+            return {
+                "action": "SLEEP",
+                "reason": "cursor_implementing",
+                "wake_at": automation["next_wake_at"],
+            }
+        if phase["status"] == IMPLEMENTATION_REVIEW:
+            automation["stage"] = "review_implement"
+            save_state(state)
+            return build_codex_task(
+                state,
+                phase_id,
+                "review_implement",
+                instructions=(
+                    "Read only read_paths and diff_paths. Score implementation 0-10. "
+                    "If score < threshold, run fix with concrete feedback, notify-summary "
+                    "(Russian), automation-advance to wait_cursor_fix with wake-minutes 5, "
+                    "then STOP. If score >= threshold, run phase-ready with --score and "
+                    "--summary (Russian). STOP immediately after phase-ready."
+                ),
+            )
+        schedule_automation_wake(automation, 5)
+        save_state(state)
+        return {
+            "action": "SLEEP",
+            "reason": "waiting_for_implementation",
+            "phase_status": phase["status"],
+            "wake_at": automation["next_wake_at"],
+        }
+
+    if stage == "review_implement":
+        if phase["status"] == IMPLEMENTATION_REVIEW:
+            return build_codex_task(
+                state,
+                phase_id,
+                "review_implement",
+                instructions=(
+                    "Read only read_paths and diff_paths. Score implementation 0-10. "
+                    "If score < threshold, run fix with concrete feedback, notify-summary "
+                    "(Russian), automation-advance to wait_cursor_fix with wake-minutes 5, "
+                    "then STOP. If score >= threshold, run phase-ready with --score and "
+                    "--summary (Russian). STOP immediately after phase-ready."
+                ),
+            )
+        automation["stage"] = "wait_cursor_implement"
+        schedule_automation_wake(automation, 5)
+        save_state(state)
+        return {
+            "action": "SLEEP",
+            "reason": "implementation_not_ready",
+            "phase_status": phase["status"],
+            "wake_at": automation["next_wake_at"],
+        }
+
+    if stage == "wait_cursor_fix":
+        if phase["status"] == "implementation_fixing":
+            schedule_automation_wake(automation, 5)
+            save_state(state)
+            return {
+                "action": "SLEEP",
+                "reason": "cursor_fixing",
+                "wake_at": automation["next_wake_at"],
+            }
+        if phase["status"] == IMPLEMENTATION_REVIEW:
+            automation["stage"] = "review_implement"
+            save_state(state)
+            return build_codex_task(
+                state,
+                phase_id,
+                "review_implement",
+                instructions=(
+                    "Read only read_paths and diff_paths. Score implementation 0-10. "
+                    "If score < threshold, run fix with concrete feedback, notify-summary "
+                    "(Russian), automation-advance to wait_cursor_fix with wake-minutes 5, "
+                    "then STOP. If score >= threshold, run phase-ready with --score and "
+                    "--summary (Russian). STOP immediately after phase-ready."
+                ),
+            )
+        schedule_automation_wake(automation, 5)
+        save_state(state)
+        return {
+            "action": "SLEEP",
+            "reason": "waiting_for_fix",
+            "phase_status": phase["status"],
+            "wake_at": automation["next_wake_at"],
+        }
+
+    return {"action": "NO_OP", "reason": f"unknown_stage:{stage}"}
+
+
+def command_migrate_to_current_branch(args: argparse.Namespace) -> None:
+    state = load_state(args.workflow_id)
+    branch = current_branch()
+    state["schema_version"] = SCHEMA_VERSION
+    state["worktree"] = str(ROOT)
+    state["execution_mode"] = "current_branch"
+    state["branch"] = branch
+    state.pop("base", None)
+    if "base_commit" not in state:
+        state["base_commit"] = run(["git", "rev-parse", "HEAD"]).stdout.strip()
+
+    phase_ids = sorted(state.get("phases", {}))
+    active_phase = phase_ids[0] if phase_ids else None
+    if active_phase:
+        state["automation"] = default_automation(state, active_phase)
+        automation = state["automation"]
+        automation["next_wake_at"] = now_iso()
+        if automation["stage"] in {
+            "wait_cursor_implement",
+            "review_implement",
+            "wait_cursor_fix",
+        }:
+            automation["wake_interval_minutes"] = 5
+
+    save_state(state)
+    print(
+        f"WORKFLOW_EVENT migrated workflow={args.workflow_id} "
+        f"branch={branch} worktree={ROOT}"
+    )
+    if active_phase:
+        print(f"automation_stage={state['automation']['stage']}")
+
+
+def command_events_purge_stale(args: argparse.Namespace) -> None:
+    pending = events_dir("pending")
+    archived = events_dir("history")
+    removed = 0
+    for path in sorted(pending.glob("*.json")):
+        event = json.loads(path.read_text(encoding="utf-8"))
+        if args.workflow_id and event.get("workflow_id") != args.workflow_id:
+            continue
+        target = archived / path.name
+        if target.exists():
+            target.unlink()
+        path.replace(target)
+        removed += 1
+    print(f"WORKFLOW_EVENT events_purged count={removed}")
+
+
+def command_automation_tick(args: argparse.Namespace) -> None:
+    reconcile_dead_jobs()
+    command_telegram_poll(argparse.Namespace())
+    state = load_state(args.workflow_id)
+    tick_response(handle_automation_tick(state))
+
+
+def command_automation_advance(args: argparse.Namespace) -> None:
+    state = load_state(args.workflow_id)
+    automation = ensure_automation(state)
+    stage = validate_id(args.stage, "STAGE")
+    if stage not in AUTOMATION_STAGES:
+        die(f"unknown automation stage: {stage}")
+    minutes = args.wake_minutes
+    if minutes <= 0:
+        die("wake-minutes must be positive")
+    schedule_automation_wake(automation, minutes, stage=stage)
+    if args.summary:
+        automation["last_summary"] = args.summary.strip()
+    save_state(state)
+    print(
+        f"WORKFLOW_EVENT automation_advanced workflow={args.workflow_id} "
+        f"stage={stage} wake_minutes={minutes}"
+    )
+
+
+def command_automation_pause(args: argparse.Namespace) -> None:
+    state = load_state(args.workflow_id)
+    automation = ensure_automation(state)
+    automation["paused"] = True
+    automation["pause_reason"] = (args.reason or "manual_pause").strip()
+    automation["stage"] = "phase_done"
+    save_state(state)
+    reason = automation["pause_reason"]
+    phase_id = automation.get("active_phase_id")
+    if phase_id and phase_id in state.get("phases", {}):
+        body = f"Automation paused.\nReason: {reason}"
+        notify_telegram(format_summary_message(state, phase_id, body))
+    else:
+        notify_telegram(
+            f"{state['workflow_id']}\nAutomation paused.\nReason: {reason}"
+        )
+    print(f"WORKFLOW_EVENT automation_paused workflow={args.workflow_id}")
+
+
+def command_automation_resume(args: argparse.Namespace) -> None:
+    state = load_state(args.workflow_id)
+    automation = ensure_automation(state)
+    phase_id = automation.get("active_phase_id")
+    if not phase_id and state.get("phases"):
+        phase_id = sorted(state["phases"])[0]
+        automation["active_phase_id"] = phase_id
+    automation["paused"] = False
+    automation["pause_reason"] = None
+    if phase_id:
+        automation["stage"] = infer_automation_stage(state, phase_id)
+    automation["next_wake_at"] = now_iso()
+    save_state(state)
+    print(
+        f"WORKFLOW_EVENT automation_resumed workflow={args.workflow_id} "
+        f"stage={automation.get('stage')}"
+    )
+
+
+def command_notify_summary(args: argparse.Namespace) -> None:
+    state = load_state(args.workflow_id)
+    phase_id = validate_id(args.phase_id, "PHASE_ID")
+    summary = joined(args.summary, "summary")
+    message = format_summary_message(state, phase_id, summary)
+    notify_telegram(message)
+    automation = ensure_automation(state)
+    automation["last_summary"] = summary
+    automation["last_action_at"] = now_iso()
+    save_state(state)
+    print(f"WORKFLOW_EVENT summary_sent workflow={args.workflow_id} phase={phase_id}")
+
+
+def command_phase_ready(args: argparse.Namespace) -> None:
+    state = load_state(args.workflow_id)
+    phase = get_phase(state, args.phase_id)
+    if phase["status"] not in {IMPLEMENTATION_REVIEW, "implementation_fixing"}:
+        die(
+            f"phase-ready requires {IMPLEMENTATION_REVIEW} or implementation_fixing, "
+            f"got {phase['status']}"
+        )
+    score = args.score
+    if score is not None and (score < 0 or score > 10):
+        die("score must be between 0 and 10")
+    phase["status"] = PHASE_READY
+    phase["ready_at"] = now_iso()
+    if score is not None:
+        phase["ready_score"] = score
+    automation = ensure_automation(state)
+    if score is not None:
+        automation["last_score"] = score
+    automation["paused"] = True
+    automation["pause_reason"] = "phase_ready"
+    automation["stage"] = "phase_done"
+    if args.summary:
+        automation["last_summary"] = args.summary.strip()
+    save_state(state)
+    summary = args.summary or (
+        f"Phase {args.phase_id} is ready for your review and commit."
+    )
+    if score is not None:
+        summary = f"Оценка реализации: {score}/10\n\n{summary}"
+    notify_telegram(format_summary_message(state, args.phase_id, summary))
+    emit_event(
+        state,
+        "phase_ready_for_user",
+        phase_id=args.phase_id,
+        details={"score": score},
+        actionable=False,
+        notify=False,
+    )
+    print(
+        f"WORKFLOW_EVENT phase_ready workflow={state['workflow_id']} "
+        f"phase={args.phase_id} score={score}"
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Asynchronous Codex-led workflow for Cursor Agent"
@@ -1565,6 +2185,47 @@ def build_parser() -> argparse.ArgumentParser:
 
     project_info = sub.add_parser("project-info")
     project_info.set_defaults(func=command_project_info)
+
+    migrate = sub.add_parser("migrate-to-current-branch")
+    migrate.add_argument("workflow_id")
+    migrate.set_defaults(func=command_migrate_to_current_branch)
+
+    purge = sub.add_parser("events-purge-stale")
+    purge.add_argument("workflow_id", nargs="?")
+    purge.set_defaults(func=command_events_purge_stale)
+
+    tick = sub.add_parser("automation-tick")
+    tick.add_argument("workflow_id")
+    tick.set_defaults(func=command_automation_tick)
+
+    advance = sub.add_parser("automation-advance")
+    advance.add_argument("workflow_id")
+    advance.add_argument("--stage", required=True)
+    advance.add_argument("--wake-minutes", type=int, required=True)
+    advance.add_argument("--summary")
+    advance.set_defaults(func=command_automation_advance)
+
+    pause = sub.add_parser("automation-pause")
+    pause.add_argument("workflow_id")
+    pause.add_argument("--reason")
+    pause.set_defaults(func=command_automation_pause)
+
+    resume = sub.add_parser("automation-resume")
+    resume.add_argument("workflow_id")
+    resume.set_defaults(func=command_automation_resume)
+
+    notify = sub.add_parser("notify-summary")
+    notify.add_argument("workflow_id")
+    notify.add_argument("phase_id")
+    notify.add_argument("summary", nargs=argparse.REMAINDER)
+    notify.set_defaults(func=command_notify_summary)
+
+    ready = sub.add_parser("phase-ready")
+    ready.add_argument("workflow_id")
+    ready.add_argument("phase_id")
+    ready.add_argument("--score", type=float)
+    ready.add_argument("--summary")
+    ready.set_defaults(func=command_phase_ready)
 
     internal = sub.add_parser("_run-job")
     internal.add_argument("workflow_id")

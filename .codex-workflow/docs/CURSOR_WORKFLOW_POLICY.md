@@ -2,7 +2,7 @@
 
 ## Roles
 
-- The user owns product decisions and acceptance testing.
+- The user owns product decisions, commits, and acceptance testing.
 - Codex is the curator, tech lead, reviewer and only phase approver.
 - Cursor Agent is the execution engineer. It plans and implements assigned work.
 
@@ -27,8 +27,21 @@ Do not silently contradict a higher-priority source.
 - Do not create or switch branches and do not create Git worktrees.
 - Preserve unrelated changes.
 - Do not run `git reset`, `git checkout`, destructive cleanup or history rewrite.
-- Do not commit or push. Codex creates reviewed phase commits.
+- Do not commit or push. The user commits after `phase-ready`.
 - Keep implementation inside the approved phase scope.
+
+## Codex Automation Rules
+
+Codex runs via a thread automation heartbeat (2-minute interval). Each wake:
+
+1. Run `automation-tick WORKFLOW_ID` first.
+2. If the result is `NO_OP`, `SLEEP`, or `DISPATCHED` — stop immediately.
+3. If the result is `CODEX_TASK` — perform exactly one task, then stop.
+4. Never chain approve + implement, or fix + review, in the same wake.
+5. Read only files listed in the tick payload (`read_paths`, `diff_paths`).
+6. Always send a Russian `notify-summary` before stopping on dispatch or review.
+
+After `phase-ready`, pause the thread automation in Codex UI.
 
 ## Planning Standard
 
@@ -43,6 +56,8 @@ Every phase plan must include:
 - risks and edge cases;
 - stable todo identifiers with honest statuses.
 
+Plan review target: **10/10** before approval.
+
 ## Implementation Standard
 
 - Inspect the current checkout before editing.
@@ -51,6 +66,8 @@ Every phase plan must include:
 - Run focused verification and report failures honestly.
 - Update phase-plan todos only for completed work.
 - Finish with changed files, behavior, tests and remaining risks.
+
+Implementation review target: **>= 9.5/10** before `phase-ready`.
 
 ## Blocking Questions
 
@@ -86,9 +103,19 @@ is authorized to answer workflow questions.
 The required lifecycle is:
 
 ```text
-phase plan -> Codex review -> approval -> implementation -> Codex review
--> phase commit -> user testing -> acceptance
+phase plan -> Codex review -> approval -> (2 min) -> implementation
+-> Codex review -> fix loop (>= 9.5/10) -> phase-ready
+-> user commit -> user testing -> accept-test -> next phase
 ```
 
 If Codex or the user reports findings, Cursor fixes them in the same phase chat.
 The next phase does not begin until user acceptance.
+
+## Telegram Summaries
+
+Formal event notifications (`workflow / phase / event / status`) are for
+technical events only (`*_started`, failures).
+
+Every user-facing step must include a short Russian summary via
+`notify-summary`: current stage, what was done, what Cursor is doing now, and
+the expected next check.

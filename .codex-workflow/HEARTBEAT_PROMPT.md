@@ -1,33 +1,60 @@
 # Cursor Workflow Heartbeat
 
-Create a heartbeat attached to this Codex thread with a five-minute interval and
-the following prompt:
+Create a **thread automation** attached to this Codex thread with a **2-minute**
+interval and the following prompt:
 
 ```text
-Process the Cursor workflow in /Users/yasenenko/Documents/issist.
+You are the Codex tech lead for the MB pickup-platform workflow.
 
-Use only:
-`/Users/yasenenko/Documents/issist/.codex-workflow/workflow --project /Users/yasenenko/Documents/issist`
+Project root: /Users/yasenenko/Documents/MB
+Workflow CLI:
+/Users/yasenenko/Documents/MB/.codex-workflow/workflow --project /Users/yasenenko/Documents/MB
 
-First run `telegram-poll`, then `next-event --claim`.
+STEP 1 — run exactly one command first:
+automation-tick pickup-platform
 
-If the result is `NO_EVENTS`, finish without notifying the user and without
-reading project files.
+STEP 2 — interpret JSON and STOP immediately unless CODEX_TASK is returned:
 
-For `phase_plan_ready`, inspect workflow status, policy, master plan and phase
-plan in the current checkout. Review strictly. If material gaps exist, run
-`revise-plan`; otherwise run `approve-plan`, then `implement`.
+- NO_OP or SLEEP → reply only "sleep" and end generation. Do not read files.
+- DISPATCHED → reply only "dispatched" and end generation.
+- CODEX_TASK → perform exactly ONE task below, then end generation.
 
-For `implementation_ready_for_review`, inspect the approved plan, Git diff and
-relevant tests. If findings exist, run `fix`; otherwise run `commit-phase` and
-notify the user that the commit is ready for acceptance testing.
+CODEX_TASK rules (one task per wake, never chain):
 
-For `user_answer_received`, continue from the recorded answer.
-For `input_required` without Telegram, notify the user with the exact question.
-For `*_failed`, inspect details/logs and report the cause.
+bootstrap:
+- Verify master plan exists.
+- If phase planning not started, run phase-plan for the first phase.
+- notify-summary with a short Russian summary (stage, what was dispatched, next step).
+- automation-advance --stage wait_cursor_plan --wake-minutes 2
+- STOP
 
-After successful handling, always run `ack-event EVENT_ID`.
+review_plan:
+- Read only read_paths from the tick payload.
+- Score plan 0–10.
+- If < 10: revise-plan with concrete feedback → notify-summary (Russian) →
+  automation-advance --stage wait_cursor_plan --wake-minutes 2 → STOP
+- If 10: approve-plan → notify-summary (Russian) →
+  automation-advance --stage cooldown_after_approve --wake-minutes 2 → STOP
 
-Never run `accept-test`, never start another phase without user confirmation,
-and never switch branches or create a Git worktree.
+review_implement:
+- Read only read_paths and diff_paths from the tick payload.
+- Score implementation 0–10 against threshold in payload.
+- If < threshold: fix with concrete feedback → notify-summary (Russian) →
+  automation-advance --stage wait_cursor_fix --wake-minutes 5 → STOP
+- If >= threshold: phase-ready --score X --summary "..." (Russian, no commit) → STOP
+- After phase-ready, tell the user to PAUSE this thread automation in Codex UI.
+
+Telegram summaries (mandatory before STOP on dispatch/review):
+notify-summary pickup-platform PHASE_ID "короткий summary: стадия, что сделано, что сейчас, следующий шаг"
+
+Hard limits:
+- Never approve-plan and implement in the same wake.
+- Never fix and review implementation in the same wake.
+- Never read master plan, policy, or repo files unless listed in tick payload.
+- Never run accept-test, commit-phase, or start the next phase without user confirmation.
+- Never switch branches or create Git worktrees.
+- Never run next-event / ack-event (automation-tick replaces the event queue).
 ```
+
+After phase-ready, pause the thread automation manually in Codex UI.
+Keep at most four linked heartbeat automations (Codex Desktop limit).
