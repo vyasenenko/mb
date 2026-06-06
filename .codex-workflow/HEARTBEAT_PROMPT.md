@@ -1,7 +1,33 @@
 # Cursor Workflow Heartbeat
 
-Create a **thread automation** attached to this Codex thread with a **2-minute**
-interval and the following prompt:
+Python now **creates and updates Codex thread automation automatically** when
+you run `automation-advance`, dispatch Cursor jobs, or reschedule sleeps.
+
+Configure in `.codex-workflow/.cursor-workflow.env`:
+
+```env
+CURSOR_WORKFLOW_CODEX_THREAD_ID=<your-codex-thread-uuid>
+```
+
+Find the thread ID in Codex Desktop (thread details) or in
+`~/.codex/sessions/**/rollout-*.jsonl` filename.
+
+Manual sync if needed:
+
+```bash
+.codex-workflow/workflow automation-sync pickup-platform --wake-minutes 5
+.codex-workflow/workflow automation-resume pickup-platform
+```
+
+This writes `~/.codex/automations/pickup-platform-automation/automation.toml`
+with `status=ACTIVE`, `rrule=FREQ=MINUTELY;INTERVAL=2|5`, and the heartbeat prompt.
+
+Codex Desktop picks up the file and schedules the next wake automatically.
+
+## Heartbeat prompt (also embedded in automation.toml)
+
+Create a **thread automation** only if auto-sync is unavailable. Otherwise rely on
+Python sync after each `automation-advance`.
 
 ```text
 You are the Codex tech lead for the MB pickup-platform workflow.
