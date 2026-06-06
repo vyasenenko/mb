@@ -1,7 +1,4 @@
-version: "3.9"
-
 services:
-  # --- Backend ---
   backend:
     build:
       context: ./backend
@@ -12,20 +9,19 @@ services:
       - .env
     environment:
       - POSTGRES_HOST=postgres
-      - QDRANT_HOST=qdrant
+      - DEV_AUTH_ENABLED=true
       - S3_ENDPOINT_URL=http://minio:9000
     depends_on:
       postgres:
         condition: service_healthy
-      qdrant:
-        condition: service_started
       minio:
         condition: service_started
     volumes:
-      - ./backend/app:/app/app  # hot reload in dev
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+      - ./backend/app:/app/app
+      - ./backend/alembic:/app/alembic
+      - ./backend/alembic.ini:/app/alembic.ini
+    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
 
-  # --- Frontend ---
   frontend:
     image: node:20-alpine
     ports:
@@ -38,7 +34,6 @@ services:
     working_dir: /app
     command: sh -c "npm install && npx next dev"
 
-  # --- PostgreSQL ---
   postgres:
     image: postgres:16-alpine
     ports:
@@ -55,16 +50,6 @@ services:
       timeout: 5s
       retries: 5
 
-  # --- Qdrant ---
-  qdrant:
-    image: qdrant/qdrant:v1.13.0
-    ports:
-      - "6333:6333"
-      - "6334:6334"
-    volumes:
-      - qdrant_data:/qdrant/storage
-
-  # --- MinIO (S3-compatible storage for videos/images) ---
   minio:
     image: minio/minio:latest
     ports:
@@ -77,8 +62,21 @@ services:
       - minio_data:/data
     command: server /data --console-address ":9001"
 
+  worker:
+    profiles: ["worker-dev"]
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    env_file:
+      - .env
+    environment:
+      - POSTGRES_HOST=postgres
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: python -m app.worker
+
 volumes:
   postgres_data:
-  qdrant_data:
   frontend_node_modules:
   minio_data:

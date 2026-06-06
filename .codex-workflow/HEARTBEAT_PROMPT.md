@@ -15,7 +15,7 @@ If the result is `NO_EVENTS`, finish without notifying the user and without
 reading project files.
 
 For `phase_plan_ready`, inspect workflow status, policy, master plan and phase
-plan in the event worktree. Review strictly. If material gaps exist, run
+plan in the current checkout. Review strictly. If material gaps exist, run
 `revise-plan`; otherwise run `approve-plan`, then `implement`.
 
 For `implementation_ready_for_review`, inspect the approved plan, Git diff and
@@ -29,5 +29,5 @@ For `*_failed`, inspect details/logs and report the cause.
 After successful handling, always run `ack-event EVENT_ID`.
 
 Never run `accept-test`, never start another phase without user confirmation,
-and never modify the main worktree.
+and never switch branches or create a Git worktree.
 ```

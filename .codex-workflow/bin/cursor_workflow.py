@@ -70,7 +70,6 @@ PROJECT_KEY = (
     + hashlib.sha256(str(ROOT).encode()).hexdigest()[:10]
 )
 STATE_ROOT = WORKFLOW_HOME / "state" / PROJECT_KEY
-WORKTREES_ROOT = WORKFLOW_HOME / "worktrees" / PROJECT_KEY
 
 
 def load_local_env() -> None:
@@ -167,9 +166,25 @@ def save_state(state: dict[str, Any]) -> None:
 
 def workspace(state: dict[str, Any]) -> Path:
     path = Path(state["worktree"]).resolve()
-    if not path.is_dir():
-        die(f"workflow worktree is missing: {path}")
+    if path != ROOT:
+        die(
+            "this workflow was created by the legacy isolated-worktree mode; "
+            "create a new workflow in the current-branch mode"
+        )
+    branch = current_branch()
+    if state.get("branch") != branch:
+        die(
+            f"workflow belongs to branch {state.get('branch')}, "
+            f"but current branch is {branch}"
+        )
     return path
+
+
+def current_branch() -> str:
+    branch = run(["git", "branch", "--show-current"]).stdout.strip()
+    if not branch:
+        die("workflow cannot run from a detached HEAD")
+    return branch
 
 
 def relative_to(path: Path, parent: Path) -> str:
@@ -470,7 +485,7 @@ def plan_path(state: dict[str, Any], phase_id: str) -> Path:
 def master_path(state: dict[str, Any]) -> Path:
     path = workspace(state) / state["master_plan"]
     if not path.is_file():
-        die(f"master plan is missing from workflow branch: {path}")
+        die(f"master plan is missing from the current branch: {path}")
     return path
 
 
@@ -985,29 +1000,21 @@ def command_init(args: argparse.Namespace) -> None:
     if changed:
         die("master plan must be committed before workflow init")
 
-    branch = args.branch or f"codex/{workflow_id}"
-    worktree = WORKTREES_ROOT / workflow_id
-    if worktree.exists():
-        die(f"worktree path already exists: {worktree}")
-    WORKTREES_ROOT.mkdir(parents=True, exist_ok=True)
-    run(
-        [
-            "git",
-            "worktree",
-            "add",
-            "-b",
-            branch,
-            str(worktree),
-            args.base,
-        ]
-    )
+    dirty = run(
+        ["git", "status", "--porcelain", "--untracked-files=all"]
+    ).stdout.strip()
+    if dirty:
+        die("current worktree must be clean before workflow init")
+
+    branch = current_branch()
     state = {
-        "schema_version": 2,
+        "schema_version": 3,
         "workflow_id": workflow_id,
         "master_plan": relative_master,
         "branch": branch,
-        "base": args.base,
-        "worktree": str(worktree),
+        "base_commit": run(["git", "rev-parse", "HEAD"]).stdout.strip(),
+        "worktree": str(ROOT),
+        "execution_mode": "current_branch",
         "mode": "gated",
         "status": "active",
         "created_at": now_iso(),
@@ -1018,7 +1025,7 @@ def command_init(args: argparse.Namespace) -> None:
     emit_event(state, "workflow_initialized", actionable=False)
     print(f"WORKFLOW_EVENT initialized workflow={workflow_id}")
     print(f"branch={branch}")
-    print(f"worktree={worktree}")
+    print(f"worktree={ROOT}")
 
 
 def command_phase_plan(args: argparse.Namespace) -> None:
@@ -1454,7 +1461,7 @@ def command_project_info(_: argparse.Namespace) -> None:
     print(f"project_key={PROJECT_KEY}")
     print(f"workflow_home={WORKFLOW_HOME}")
     print(f"state_root={STATE_ROOT}")
-    print(f"worktrees_root={WORKTREES_ROOT}")
+    print(f"execution_mode=current_branch")
     print(f"policy={POLICY_PATH}")
 
 
@@ -1467,8 +1474,6 @@ def build_parser() -> argparse.ArgumentParser:
     init = sub.add_parser("init")
     init.add_argument("workflow_id")
     init.add_argument("master_plan")
-    init.add_argument("--base", default="HEAD")
-    init.add_argument("--branch")
     init.set_defaults(func=command_init)
 
     plan = sub.add_parser("phase-plan")

@@ -2,11 +2,11 @@
 
 from fastapi import APIRouter
 
-from app.schemas import HealthResponse
+from app.schemas.common import HealthResponse
 
 router = APIRouter()
 
 
 @router.get("/health", response_model=HealthResponse)
-async def health():
+async def health() -> HealthResponse:
     return HealthResponse()

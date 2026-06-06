@@ -1,4 +1,4 @@
-"""AI Agent Backend — Configuration."""
+"""Pickup Operations Platform — Configuration."""
 
 from pydantic_settings import BaseSettings
 
@@ -6,16 +6,8 @@ from pydantic_settings import BaseSettings
 class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
 
-    # LLM
-    anthropic_api_key: str = ""
-    openai_api_key: str = ""
-    primary_model: str = "claude-sonnet-4-20250514"
-    fallback_model: str = "gpt-4o-mini"
-
-    # Qdrant
-    qdrant_host: str = "localhost"
-    qdrant_port: int = 6333
-    qdrant_collection: str = "agent_memory"
+    app_name: str = "Pickup Operations API"
+    app_version: str = "0.1.0"
 
     # PostgreSQL
     postgres_host: str = "localhost"
@@ -29,19 +21,11 @@ class Settings(BaseSettings):
     backend_port: int = 8000
     backend_cors_origins: str = "http://localhost:3000"
 
-    # LangSmith
-    langchain_tracing_v2: bool = True
-    langchain_api_key: str = ""
-    langchain_project: str = "ai-agent"
+    # Development auth (non-production)
+    dev_auth_enabled: bool = False
+    dev_auth_token_prefix: str = "dev"
 
-    # Security
-    api_secret_key: str = "changeme_generate_a_random_key"
-
-    # ElevenLabs
-    elevenlabs_api_key: str = ""
-    elevenlabs_default_voice_id: str = ""
-
-    # S3 / DO Spaces / MinIO
+    # S3 / MinIO (retained for compose compatibility)
     s3_endpoint_url: str = "http://minio:9000"
     s3_access_key: str = "minioadmin"
     s3_secret_key: str = "minioadmin"

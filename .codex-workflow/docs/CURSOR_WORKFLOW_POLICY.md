@@ -23,7 +23,8 @@ Do not silently contradict a higher-priority source.
 
 ## Scope And Git Safety
 
-- Work only in the workflow worktree and workflow branch.
+- Work only in the current checkout and the branch recorded by workflow init.
+- Do not create or switch branches and do not create Git worktrees.
 - Preserve unrelated changes.
 - Do not run `git reset`, `git checkout`, destructive cleanup or history rewrite.
 - Do not commit or push. Codex creates reviewed phase commits.
@@ -44,7 +45,7 @@ Every phase plan must include:
 
 ## Implementation Standard
 
-- Inspect the current worktree before editing.
+- Inspect the current checkout before editing.
 - Follow existing module ownership and local patterns.
 - Add tests proportional to behavioral risk.
 - Run focused verification and report failures honestly.

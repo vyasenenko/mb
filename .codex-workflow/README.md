@@ -11,7 +11,6 @@ docs/CURSOR_WORKFLOW_POLICY.md
 HEARTBEAT_PROMPT.md
 .cursor-workflow.env        Telegram secrets
 state/                      events, logs and Cursor responses
-worktrees/                  isolated workflow branches
 ```
 
 The project itself contains only master plans, `.cursor/plans/`, application
@@ -35,6 +34,8 @@ Run from the project root:
 ```
 
 The master plan must be tracked and committed before `init`.
+The entire Git worktree must also be clean. Workflow execution stays in the
+current branch and current checkout; it does not create branches or worktrees.
 
 ## Telegram
 
@@ -51,7 +52,8 @@ Use a dedicated bot without a webhook.
 ## Lifecycle
 
 ```text
-master plan -> phase plan -> Codex review -> implementation -> Codex review
+clean current branch -> master plan -> phase plan -> Codex review
+-> implementation -> Codex review
 -> phase commit -> user testing -> acceptance -> next phase
 ```
 

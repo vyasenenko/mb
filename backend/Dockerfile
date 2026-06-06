@@ -11,6 +11,8 @@ COPY pyproject.toml .
 RUN pip install --no-cache-dir $(python -c "import tomllib; deps=tomllib.load(open('pyproject.toml','rb'))['project']['dependencies']; print(' '.join(deps))")
 
 COPY app/ app/
+COPY alembic/ alembic/
+COPY alembic.ini .
 
 EXPOSE 8000
 

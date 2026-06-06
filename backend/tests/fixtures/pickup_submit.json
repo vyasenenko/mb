@@ -1,0 +1,21 @@
+{
+  "client_request_id": "11111111-1111-4111-8111-111111111111",
+  "driver_profile_id": "00000000-0000-0000-0000-000000000001",
+  "warehouse_id": "00000000-0000-0000-0000-000000000002",
+  "project_id": "00000000-0000-0000-0000-000000000003",
+  "notes": "Demo pickup request",
+  "occurred_at": "2026-06-06T12:00:00.000Z",
+  "offline_created": true,
+  "gps_metadata": {"lat": 51.5, "lon": -0.1},
+  "device_metadata": {"client_submitted_at": "2026-06-06T11:59:00.000Z"},
+  "items": [
+    {
+      "client_line_id": "22222222-2222-4222-8222-222222222222",
+      "item_id": "00000000-0000-0000-0000-000000000010",
+      "quantity": "2.5",
+      "unit": "ea",
+      "condition": "good",
+      "notes": "Line 1"
+    }
+  ]
+}
