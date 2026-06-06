@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+workflow_home="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+project="$(pwd)"
+
+if [[ "${1:-}" == "--project" ]]; then
+  [[ $# -ge 2 ]] || {
+    printf '%s\n' "--project requires a path" >&2
+    exit 1
+  }
+  project="$(cd "$2" && pwd)"
+  shift 2
+fi
+
+export CURSOR_WORKFLOW_HOME="$workflow_home"
+export CURSOR_WORKFLOW_PROJECT="$project"
+
+exec python3 "$workflow_home/bin/cursor_workflow.py" "$@"

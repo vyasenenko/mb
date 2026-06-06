@@ -1,0 +1,1581 @@
+#!/usr/bin/env python3
+"""Codex-led, asynchronous development workflow for Cursor Agent."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+
+VALID_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+QUESTION_PATTERN = re.compile(
+    r"<workflow_question>\s*(\{.*?\})\s*</workflow_question>",
+    re.DOTALL,
+)
+PLAN_REVIEW = "plan_pending_review"
+PLAN_APPROVED = "plan_approved"
+IMPLEMENTATION_REVIEW = "implementation_pending_review"
+USER_TEST = "phase_committed_pending_user_test"
+COMPLETED = "completed"
+
+
+def now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def now_iso() -> str:
+    return now().isoformat()
+
+
+def die(message: str) -> None:
+    print(f"cursor_workflow: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def git_root() -> Path:
+    project = os.environ.get("CURSOR_WORKFLOW_PROJECT", "").strip()
+    cwd = Path(project).expanduser().resolve() if project else Path.cwd()
+    result = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=cwd,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        die("run this command inside the main git repository")
+    return Path(result.stdout.strip()).resolve()
+
+
+ROOT = git_root()
+SCRIPT_PATH = Path(__file__).resolve()
+DEFAULT_HOME = SCRIPT_PATH.parent.parent
+WORKFLOW_HOME = Path(
+    os.environ.get("CURSOR_WORKFLOW_HOME", str(DEFAULT_HOME))
+).expanduser().resolve()
+PROJECT_KEY = (
+    re.sub(r"[^A-Za-z0-9._-]+", "-", ROOT.name).strip("-")
+    + "-"
+    + hashlib.sha256(str(ROOT).encode()).hexdigest()[:10]
+)
+STATE_ROOT = WORKFLOW_HOME / "state" / PROJECT_KEY
+WORKTREES_ROOT = WORKFLOW_HOME / "worktrees" / PROJECT_KEY
+
+
+def load_local_env() -> None:
+    paths = [
+        WORKFLOW_HOME / ".cursor-workflow.env",
+        WORKFLOW_HOME / "projects" / f"{PROJECT_KEY}.env",
+    ]
+    for path in paths:
+        if not path.is_file():
+            continue
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip()
+            if (
+                len(value) >= 2
+                and value[0] == value[-1]
+                and value[0] in {"'", '"'}
+            ):
+                value = value[1:-1]
+            if key:
+                os.environ.setdefault(key, value)
+
+
+load_local_env()
+WORKER = Path(
+    os.environ.get("CURSOR_WORKER_PATH", str(SCRIPT_PATH.with_name("cursor_worker.sh")))
+).resolve()
+POLICY_PATH = Path(
+    os.environ.get(
+        "CURSOR_WORKFLOW_POLICY_PATH",
+        str(WORKFLOW_HOME / "docs" / "CURSOR_WORKFLOW_POLICY.md"),
+    )
+).resolve()
+
+
+def validate_id(value: str, label: str) -> str:
+    if not VALID_ID.fullmatch(value):
+        die(f"{label} must match {VALID_ID.pattern}")
+    return value
+
+
+def run(
+    command: list[str],
+    *,
+    cwd: Path = ROOT,
+    check: bool = True,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    result = subprocess.run(
+        command,
+        cwd=cwd,
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if check and result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip()
+        die(f"command failed ({result.returncode}): {' '.join(command)}\n{detail}")
+    return result
+
+
+def workflow_dir(workflow_id: str) -> Path:
+    return STATE_ROOT / validate_id(workflow_id, "WORKFLOW_ID")
+
+
+def state_path(workflow_id: str) -> Path:
+    return workflow_dir(workflow_id) / "workflow.json"
+
+
+def load_state(workflow_id: str) -> dict[str, Any]:
+    path = state_path(workflow_id)
+    if not path.is_file():
+        die(f"workflow not found: {workflow_id}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save_state(state: dict[str, Any]) -> None:
+    directory = workflow_dir(state["workflow_id"])
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "workflow.json"
+    temporary = path.with_suffix(".json.tmp")
+    state["updated_at"] = now_iso()
+    temporary.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    temporary.replace(path)
+
+
+def workspace(state: dict[str, Any]) -> Path:
+    path = Path(state["worktree"]).resolve()
+    if not path.is_dir():
+        die(f"workflow worktree is missing: {path}")
+    return path
+
+
+def relative_to(path: Path, parent: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(parent.resolve()))
+    except ValueError:
+        die(f"path {path} must be inside {parent}")
+
+
+def artifact_dir(workflow_id: str, phase_id: str) -> Path:
+    path = workflow_dir(workflow_id) / "phases" / phase_id
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def events_dir(kind: str) -> Path:
+    path = STATE_ROOT / "events" / kind
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def get_phase(state: dict[str, Any], phase_id: str) -> dict[str, Any]:
+    validate_id(phase_id, "PHASE_ID")
+    phase = state.get("phases", {}).get(phase_id)
+    if not phase:
+        die(f"phase not found: {phase_id}")
+    return phase
+
+
+def require_worker() -> None:
+    if not WORKER.is_file() or not os.access(WORKER, os.X_OK):
+        die(f"Cursor worker is missing or not executable: {WORKER}")
+
+
+def create_chat() -> str:
+    require_worker()
+    result = run([str(WORKER), "create-chat"])
+    chat_id = result.stdout.strip().splitlines()[-1].strip()
+    if not chat_id:
+        die("Cursor returned an empty chat ID")
+    return chat_id
+
+
+def fingerprint(worktree: Path) -> str:
+    digest = hashlib.sha256()
+    head = run(["git", "rev-parse", "HEAD"], cwd=worktree).stdout.strip()
+    digest.update(f"HEAD\0{head}\0".encode())
+    diff = subprocess.run(
+        ["git", "diff", "--binary", "HEAD"],
+        cwd=worktree,
+        check=False,
+        capture_output=True,
+    )
+    digest.update(diff.stdout)
+    untracked = subprocess.run(
+        ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+        cwd=worktree,
+        check=False,
+        capture_output=True,
+    )
+    for raw_path in sorted(item for item in untracked.stdout.split(b"\0") if item):
+        digest.update(b"UNTRACKED\0" + raw_path + b"\0")
+        path = worktree / os.fsdecode(raw_path)
+        if path.is_file():
+            digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def git_dirty(worktree: Path) -> bool:
+    return bool(run(["git", "status", "--porcelain"], cwd=worktree).stdout.strip())
+
+
+def telegram_config() -> tuple[str, str] | None:
+    token = os.environ.get("CURSOR_WORKFLOW_TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("CURSOR_WORKFLOW_TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        return None
+    return token, chat_id
+
+
+def telegram_api(method: str, data: dict[str, str]) -> dict[str, Any] | None:
+    config = telegram_config()
+    if not config:
+        return None
+    token, _ = config
+    data = urllib.parse.urlencode(
+        data
+    ).encode()
+    request = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/{method}",
+        data=data,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        if not payload.get("ok"):
+            raise RuntimeError(payload.get("description", "Telegram API error"))
+        return payload
+    except Exception as exc:
+        print(f"cursor_workflow: Telegram notification failed: {exc}", file=sys.stderr)
+        return None
+
+
+def notify_telegram(text: str) -> int | None:
+    config = telegram_config()
+    if not config:
+        return None
+    _, chat_id = config
+    payload = telegram_api(
+        "sendMessage",
+        {
+            "chat_id": chat_id,
+            "text": text,
+            "disable_web_page_preview": "true",
+        },
+    )
+    if not payload:
+        return None
+    return int(payload["result"]["message_id"])
+
+
+def event_message(event: dict[str, Any]) -> str:
+    return (
+        "Codex / Cursor development workflow\n"
+        f"Workflow: {event['workflow_id']}\n"
+        f"Phase: {event.get('phase_id', '-')}\n"
+        f"Event: {event['type']}\n"
+        f"Status: {event.get('status', '-')}"
+    )
+
+
+def question_protocol() -> str:
+    return """
+If a genuinely blocking ambiguity cannot be resolved from the repository,
+master plan, phase plan or existing conventions, stop and return only:
+
+<workflow_question>
+{"question":"A single concrete question","options":["Option A","Option B"],"reason":"Why this blocks correct work"}
+</workflow_question>
+
+Ask at most one blocking question. Do not use this protocol for choices you can
+resolve safely from existing code or plans."""
+
+
+def workflow_policy() -> str:
+    if not POLICY_PATH.is_file():
+        die(f"workflow policy is missing: {POLICY_PATH}")
+    return POLICY_PATH.read_text(encoding="utf-8")
+
+
+def parse_workflow_question(result: str) -> dict[str, Any] | None:
+    match = QUESTION_PATTERN.search(result)
+    if not match:
+        return None
+    try:
+        question = json.loads(match.group(1))
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"invalid workflow question JSON: {exc}") from exc
+    text = question.get("question")
+    options = question.get("options", [])
+    if not isinstance(text, str) or not text.strip():
+        raise RuntimeError("workflow question has no question text")
+    if not isinstance(options, list) or not all(
+        isinstance(option, str) for option in options
+    ):
+        raise RuntimeError("workflow question options must be strings")
+    return {
+        "question": text.strip(),
+        "options": [option.strip() for option in options if option.strip()],
+        "reason": str(question.get("reason", "")).strip(),
+    }
+
+
+def question_message(
+    state: dict[str, Any],
+    phase_id: str,
+    question_id: str,
+    question: dict[str, Any],
+) -> str:
+    lines = [
+        "Вопрос по разработке",
+        f"Workflow: {state['workflow_id']}",
+        f"Phase: {phase_id}",
+        f"Question ID: {question_id}",
+        "",
+        question["question"],
+    ]
+    if question.get("options"):
+        lines.extend(["", "Варианты:"])
+        lines.extend(
+            f"{index}. {option}"
+            for index, option in enumerate(question["options"], start=1)
+        )
+    if question.get("reason"):
+        lines.extend(["", f"Почему нужно решение: {question['reason']}"])
+    lines.extend(
+        [
+            "",
+            "Ответьте reply на это сообщение или:",
+            f"/answer {question_id} ваш ответ",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def create_question(
+    state: dict[str, Any],
+    phase_id: str,
+    *,
+    target: str,
+    question: dict[str, Any],
+    resume_action: str | None,
+    previous_status: str,
+) -> dict[str, Any]:
+    phase = get_phase(state, phase_id)
+    question_id = (
+        f"{state['workflow_id']}-{phase_id}-"
+        f"{now().strftime('%Y%m%d%H%M%S%f')}"
+    )
+    telegram_message_id = notify_telegram(
+        question_message(state, phase_id, question_id, question)
+    )
+    pending = {
+        "question_id": question_id,
+        "target": target,
+        "question": question["question"],
+        "options": question.get("options", []),
+        "reason": question.get("reason", ""),
+        "resume_action": resume_action,
+        "previous_status": previous_status,
+        "asked_at": now_iso(),
+        "telegram_message_id": telegram_message_id,
+    }
+    phase["pending_question"] = pending
+    phase["status"] = "waiting_for_input"
+    save_state(state)
+    emit_event(
+        state,
+        "input_required",
+        phase_id=phase_id,
+        details={
+            "question_id": question_id,
+            "target": target,
+            "question": question["question"],
+            "telegram_configured": telegram_message_id is not None,
+        },
+        actionable=telegram_message_id is None,
+        notify=False,
+    )
+    return pending
+
+
+def emit_event(
+    state: dict[str, Any],
+    event_type: str,
+    *,
+    phase_id: str | None = None,
+    details: dict[str, Any] | None = None,
+    actionable: bool = True,
+    notify: bool = True,
+) -> dict[str, Any]:
+    stamp = now().strftime("%Y%m%dT%H%M%S%fZ")
+    event_id = f"{stamp}-{state['workflow_id']}-{phase_id or 'workflow'}-{event_type}"
+    event = {
+        "event_id": event_id,
+        "type": event_type,
+        "workflow_id": state["workflow_id"],
+        "phase_id": phase_id,
+        "status": (
+            state["phases"][phase_id]["status"]
+            if phase_id and phase_id in state.get("phases", {})
+            else state["status"]
+        ),
+        "created_at": now_iso(),
+        "branch": state["branch"],
+        "worktree": state["worktree"],
+        "details": details or {},
+    }
+    target = events_dir("pending" if actionable else "history") / f"{event_id}.json"
+    temporary = target.with_suffix(".json.tmp")
+    temporary.write_text(
+        json.dumps(event, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    temporary.replace(target)
+    if notify:
+        notify_telegram(event_message(event))
+    return event
+
+
+def plan_path(state: dict[str, Any], phase_id: str) -> Path:
+    return workspace(state) / ".cursor" / "plans" / (
+        f"{state['workflow_id']}_{phase_id}.plan.md"
+    )
+
+
+def master_path(state: dict[str, Any]) -> Path:
+    path = workspace(state) / state["master_plan"]
+    if not path.is_file():
+        die(f"master plan is missing from workflow branch: {path}")
+    return path
+
+
+def phase_plan_prompt(
+    state: dict[str, Any], phase_id: str, title: str, instructions: str
+) -> str:
+    relative_plan = relative_to(plan_path(state, phase_id), workspace(state))
+    return f"""You are the implementation engineer working under a Codex tech lead.
+
+Workflow policy:
+--- BEGIN WORKFLOW POLICY ---
+{workflow_policy()}
+--- END WORKFLOW POLICY ---
+
+Read `{state['master_plan']}` and inspect the current repository worktree.
+Create the complete implementation plan for phase `{phase_id}`: {title}.
+
+Additional instructions:
+{instructions}
+
+Return only the final markdown document. Do not edit files. The orchestrator will
+save the response as `{relative_plan}`.
+
+Required quality:
+- YAML frontmatter compatible with existing `.cursor/plans/*.plan.md`;
+- precise scope and explicit out-of-scope items;
+- current-state findings grounded in real files and symbols;
+- architecture, data and API contracts;
+- ordered steps with exact likely files;
+- migrations, compatibility, rollout and rollback where relevant;
+- tests, verification commands, risks, edge cases and acceptance criteria;
+- todos with stable ids and `pending` status.
+
+Do not claim work is complete and do not return progress narration.
+{question_protocol()}"""
+
+
+def revise_plan_prompt(
+    state: dict[str, Any],
+    phase_id: str,
+    phase: dict[str, Any],
+    feedback: str,
+) -> str:
+    current = (workspace(state) / phase["plan_file"]).read_text(encoding="utf-8")
+    return f"""Revise the phase plan using the Codex tech lead review.
+
+Workflow policy:
+--- BEGIN WORKFLOW POLICY ---
+{workflow_policy()}
+--- END WORKFLOW POLICY ---
+
+Master plan: `{state['master_plan']}`
+Phase: `{phase_id}` - {phase['title']}
+
+Review:
+{feedback}
+
+Current plan:
+--- BEGIN PLAN ---
+{current}
+--- END PLAN ---
+
+Return only the complete replacement markdown plan with YAML frontmatter.
+Keep todos pending. Do not edit files or include progress narration.
+{question_protocol()}"""
+
+
+def implementation_prompt(
+    state: dict[str, Any], phase_id: str, phase: dict[str, Any]
+) -> str:
+    return f"""Implement the approved phase plan as the execution engineer.
+
+Workflow policy:
+--- BEGIN WORKFLOW POLICY ---
+{workflow_policy()}
+--- END WORKFLOW POLICY ---
+
+Master plan: `{state['master_plan']}`
+Approved phase plan: `{phase['plan_file']}`
+Phase: `{phase_id}` - {phase['title']}
+
+Rules:
+- inspect the worktree before editing;
+- implement only this phase and preserve unrelated changes;
+- follow existing repository patterns and ownership boundaries;
+- run focused tests and static checks;
+- update phase-plan todos only for work actually completed;
+- do not edit the master plan unless explicitly required;
+- do not commit, push, reset, checkout or delete unrelated files;
+- finish with changed files, behavior, tests, failures and remaining risks.
+
+The Codex tech lead will review and commit accepted work.
+{question_protocol()}"""
+
+
+def fix_prompt(
+    state: dict[str, Any],
+    phase_id: str,
+    phase: dict[str, Any],
+    feedback: str,
+) -> str:
+    return f"""Address the Codex implementation review for this phase.
+
+Workflow policy:
+--- BEGIN WORKFLOW POLICY ---
+{workflow_policy()}
+--- END WORKFLOW POLICY ---
+
+Master plan: `{state['master_plan']}`
+Phase plan: `{phase['plan_file']}`
+Phase: `{phase_id}` - {phase['title']}
+
+Findings:
+{feedback}
+
+Inspect the current worktree, fix every actionable finding, preserve unrelated
+changes, rerun verification, update todos honestly and return a concise report.
+Do not commit, push, reset or rewrite unrelated work.
+{question_protocol()}"""
+
+
+def answer_prompt(
+    state: dict[str, Any],
+    phase_id: str,
+    phase: dict[str, Any],
+    answer: str,
+) -> str:
+    pending = phase["pending_question"]
+    return f"""Continue the same task after receiving the user's answer.
+
+Workflow policy:
+--- BEGIN WORKFLOW POLICY ---
+{workflow_policy()}
+--- END WORKFLOW POLICY ---
+
+Master plan: `{state['master_plan']}`
+Phase: `{phase_id}` - {phase['title']}
+Your blocking question: {pending['question']}
+User answer: {answer}
+
+Apply this answer to the work already discussed in this Cursor chat. Complete
+the original `{pending['resume_action']}` task and return its normal final
+deliverable. Do not merely acknowledge the answer.
+{question_protocol()}"""
+
+
+def cursor_command(
+    state: dict[str, Any],
+    phase: dict[str, Any],
+    *,
+    read_only: bool,
+    prompt: str,
+) -> list[str]:
+    require_worker()
+    return [
+        str(WORKER),
+        "ask" if read_only else "run",
+        "--format",
+        "json",
+        "--workspace",
+        str(workspace(state)),
+        "--chat-id",
+        phase["chat_id"],
+        prompt,
+    ]
+
+
+def parse_cursor_payload(raw: str) -> dict[str, Any]:
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        die(f"Cursor returned invalid JSON: {exc}")
+    if payload.get("is_error"):
+        die(f"Cursor reported an error: {payload.get('result', 'unknown error')}")
+    result = payload.get("result")
+    if not isinstance(result, str) or not result.strip():
+        die("Cursor response has no non-empty result")
+    return payload
+
+
+def joined(parts: list[str], label: str) -> str:
+    text = " ".join(parts).strip()
+    if not text:
+        die(f"{label} is required")
+    return text
+
+
+def start_background_job(
+    state: dict[str, Any],
+    phase_id: str,
+    action: str,
+    *,
+    feedback: str | None = None,
+) -> None:
+    phase = get_phase(state, phase_id)
+    job_path = artifact_dir(state["workflow_id"], phase_id) / "active-job.json"
+    if job_path.exists():
+        die(f"phase already has an active job: {job_path}")
+
+    baseline = fingerprint(workspace(state))
+    phase["status"] = {
+        "plan": "planning",
+        "revise-plan": "plan_revising",
+        "implement": "implementing",
+        "fix": "implementation_fixing",
+        "answer": "answering_question",
+    }[action]
+    phase["active_job"] = {
+        "action": action,
+        "phase_id": phase_id,
+        "started_at": now_iso(),
+        "baseline_fingerprint": baseline,
+    }
+    save_state(state)
+
+    command = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "_run-job",
+        state["workflow_id"],
+        phase_id,
+        action,
+    ]
+    if feedback:
+        command.extend(["--feedback", feedback])
+    log_path = artifact_dir(state["workflow_id"], phase_id) / (
+        f"{action}-{now().strftime('%Y%m%dT%H%M%SZ')}.log"
+    )
+    log_handle = log_path.open("ab")
+    process = subprocess.Popen(
+        command,
+        cwd=ROOT,
+        stdin=subprocess.DEVNULL,
+        stdout=log_handle,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        env=os.environ.copy(),
+    )
+    log_handle.close()
+    job = {
+        "pid": process.pid,
+        "action": action,
+        "phase_id": phase_id,
+        "started_at": now_iso(),
+        "log": str(log_path),
+        "baseline_fingerprint": baseline,
+    }
+    job_path.write_text(
+        json.dumps(job, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    emit_event(
+        state,
+        f"{action}_started",
+        phase_id=phase_id,
+        details={"pid": process.pid, "log": str(log_path)},
+        actionable=False,
+    )
+    print(
+        f"WORKFLOW_EVENT {action}_started workflow={state['workflow_id']} "
+        f"phase={phase_id} pid={process.pid}"
+    )
+
+
+def finish_job_file(workflow_id: str, phase_id: str) -> None:
+    path = artifact_dir(workflow_id, phase_id) / "active-job.json"
+    if path.exists():
+        path.unlink()
+
+
+def execute_job(
+    state: dict[str, Any],
+    phase_id: str,
+    action: str,
+    feedback: str | None,
+) -> None:
+    phase = get_phase(state, phase_id)
+    worktree = workspace(state)
+    baseline = fingerprint(worktree)
+    if action == "plan":
+        revision = int(phase["plan_revision"]) + 1
+        prompt = phase_plan_prompt(
+            state, phase_id, phase["title"], phase["instructions"]
+        )
+        read_only = True
+    elif action == "revise-plan":
+        revision = int(phase["plan_revision"]) + 1
+        prompt = revise_plan_prompt(
+            state, phase_id, phase, feedback or "Improve the plan."
+        )
+        read_only = True
+    elif action == "implement":
+        revision = int(phase["implementation_revision"]) + 1
+        prompt = implementation_prompt(state, phase_id, phase)
+        read_only = False
+    elif action == "fix":
+        revision = int(phase["implementation_revision"]) + 1
+        prompt = fix_prompt(state, phase_id, phase, feedback or "Fix review findings.")
+        read_only = False
+    elif action == "answer":
+        pending = phase.get("pending_question")
+        if not pending:
+            die("phase has no pending question")
+        resume_action = pending.get("resume_action")
+        if resume_action in {"plan", "revise-plan"}:
+            revision = int(phase["plan_revision"]) + 1
+            read_only = True
+        elif resume_action in {"implement", "fix"}:
+            revision = int(phase["implementation_revision"]) + 1
+            read_only = False
+        else:
+            die(f"unsupported question resume action: {resume_action}")
+        prompt = answer_prompt(
+            state, phase_id, phase, feedback or "No answer was provided."
+        )
+    else:
+        die(f"unsupported job action: {action}")
+
+    response_path = artifact_dir(state["workflow_id"], phase_id) / (
+        f"{action}-r{revision:02d}.json"
+    )
+    result = run(
+        cursor_command(state, phase, read_only=read_only, prompt=prompt),
+        cwd=worktree,
+        check=False,
+    )
+    response_path.write_text(result.stdout, encoding="utf-8")
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip())
+    payload = parse_cursor_payload(result.stdout)
+    question = parse_workflow_question(payload["result"])
+    logical_action = (
+        phase["pending_question"]["resume_action"]
+        if action == "answer"
+        else action
+    )
+    if question:
+        phase.pop("active_job", None)
+        phase["baseline_fingerprint"] = baseline
+        phase["result_fingerprint"] = fingerprint(worktree)
+        previous_status = {
+            "plan": "plan_failed",
+            "revise-plan": PLAN_REVIEW,
+            "implement": PLAN_APPROVED,
+            "fix": IMPLEMENTATION_REVIEW,
+        }[logical_action]
+        create_question(
+            state,
+            phase_id,
+            target="cursor",
+            question=question,
+            resume_action=logical_action,
+            previous_status=previous_status,
+        )
+        finish_job_file(state["workflow_id"], phase_id)
+        return
+
+    if logical_action in {"plan", "revise-plan"}:
+        target = plan_path(state, phase_id)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(payload["result"].strip() + "\n", encoding="utf-8")
+        phase["plan_file"] = relative_to(target, worktree)
+        phase["plan_revision"] = revision
+        phase["status"] = PLAN_REVIEW
+        phase["plan_updated_at"] = now_iso()
+        if feedback and action != "answer":
+            phase["last_plan_review"] = feedback
+        event_type = "phase_plan_ready"
+    else:
+        target = artifact_dir(state["workflow_id"], phase_id) / (
+            f"implementation-r{revision:02d}.md"
+        )
+        target.write_text(payload["result"].strip() + "\n", encoding="utf-8")
+        phase["implementation_revision"] = revision
+        phase["status"] = IMPLEMENTATION_REVIEW
+        phase["implementation_updated_at"] = now_iso()
+        phase["last_result"] = str(target)
+        if feedback and action != "answer":
+            phase["last_implementation_review"] = feedback
+        event_type = "implementation_ready_for_review"
+
+    phase.pop("active_job", None)
+    phase.pop("pending_question", None)
+    phase["baseline_fingerprint"] = baseline
+    phase["result_fingerprint"] = fingerprint(worktree)
+    save_state(state)
+    finish_job_file(state["workflow_id"], phase_id)
+    emit_event(
+        state,
+        event_type,
+        phase_id=phase_id,
+        details={
+            "revision": revision,
+            "baseline_fingerprint": baseline,
+            "result_fingerprint": phase["result_fingerprint"],
+            "changed": baseline != phase["result_fingerprint"],
+        },
+    )
+
+
+def command_run_job(args: argparse.Namespace) -> None:
+    job_path = artifact_dir(args.workflow_id, args.phase_id) / "active-job.json"
+    for _ in range(100):
+        if job_path.is_file():
+            break
+        time.sleep(0.05)
+    if not job_path.is_file():
+        die("background job metadata was not created")
+
+    state = load_state(args.workflow_id)
+    phase = get_phase(state, args.phase_id)
+    try:
+        execute_job(state, args.phase_id, args.action, args.feedback)
+    except BaseException as exc:
+        phase.pop("active_job", None)
+        phase["status"] = {
+            "plan": "plan_failed",
+            "revise-plan": PLAN_REVIEW,
+            "implement": PLAN_APPROVED,
+            "fix": IMPLEMENTATION_REVIEW,
+            "answer": phase.get("pending_question", {}).get(
+                "previous_status", "waiting_for_input"
+            ),
+        }.get(args.action, "failed")
+        phase["last_failure"] = str(exc)
+        phase["last_failure_at"] = now_iso()
+        save_state(state)
+        finish_job_file(state["workflow_id"], args.phase_id)
+        emit_event(
+            state,
+            f"{args.action}_failed",
+            phase_id=args.phase_id,
+            details={"error": str(exc)},
+        )
+        raise
+
+
+def process_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def reconcile_dead_jobs() -> None:
+    if not STATE_ROOT.is_dir():
+        return
+    running_statuses = {
+        "planning",
+        "plan_revising",
+        "implementing",
+        "implementation_fixing",
+        "answering_question",
+    }
+    fallback_status = {
+        "plan": "plan_failed",
+        "revise-plan": PLAN_REVIEW,
+        "implement": PLAN_APPROVED,
+        "fix": IMPLEMENTATION_REVIEW,
+        "answer": "waiting_for_input",
+    }
+    for path in STATE_ROOT.glob("*/workflow.json"):
+        state = json.loads(path.read_text(encoding="utf-8"))
+        changed = False
+        for phase_id, phase in state.get("phases", {}).items():
+            if phase.get("status") not in running_statuses:
+                continue
+            job_path = artifact_dir(state["workflow_id"], phase_id) / "active-job.json"
+            if not job_path.is_file():
+                continue
+            job = json.loads(job_path.read_text(encoding="utf-8"))
+            if process_exists(int(job["pid"])):
+                continue
+            action = job["action"]
+            phase["status"] = fallback_status.get(action, "failed")
+            phase["last_failure"] = "background Cursor process exited without result"
+            phase["last_failure_at"] = now_iso()
+            phase.pop("active_job", None)
+            job_path.unlink()
+            changed = True
+            emit_event(
+                state,
+                f"{action}_failed",
+                phase_id=phase_id,
+                details={"error": phase["last_failure"], "log": job.get("log")},
+            )
+        if changed:
+            save_state(state)
+
+
+def command_init(args: argparse.Namespace) -> None:
+    workflow_id = validate_id(args.workflow_id, "WORKFLOW_ID")
+    master = (ROOT / args.master_plan).resolve()
+    if not master.is_file():
+        die(f"master plan does not exist: {master}")
+    if state_path(workflow_id).exists():
+        die(f"workflow already exists: {workflow_id}")
+
+    relative_master = relative_to(master, ROOT)
+    tracked = run(
+        ["git", "ls-files", "--error-unmatch", relative_master],
+        check=False,
+    )
+    if tracked.returncode != 0:
+        die("master plan must be tracked and committed before workflow init")
+    changed = run(
+        ["git", "status", "--porcelain", "--", relative_master]
+    ).stdout.strip()
+    if changed:
+        die("master plan must be committed before workflow init")
+
+    branch = args.branch or f"codex/{workflow_id}"
+    worktree = WORKTREES_ROOT / workflow_id
+    if worktree.exists():
+        die(f"worktree path already exists: {worktree}")
+    WORKTREES_ROOT.mkdir(parents=True, exist_ok=True)
+    run(
+        [
+            "git",
+            "worktree",
+            "add",
+            "-b",
+            branch,
+            str(worktree),
+            args.base,
+        ]
+    )
+    state = {
+        "schema_version": 2,
+        "workflow_id": workflow_id,
+        "master_plan": relative_master,
+        "branch": branch,
+        "base": args.base,
+        "worktree": str(worktree),
+        "mode": "gated",
+        "status": "active",
+        "created_at": now_iso(),
+        "updated_at": now_iso(),
+        "phases": {},
+    }
+    save_state(state)
+    emit_event(state, "workflow_initialized", actionable=False)
+    print(f"WORKFLOW_EVENT initialized workflow={workflow_id}")
+    print(f"branch={branch}")
+    print(f"worktree={worktree}")
+
+
+def command_phase_plan(args: argparse.Namespace) -> None:
+    state = load_state(args.workflow_id)
+    master_path(state)
+    phase_id = validate_id(args.phase_id, "PHASE_ID")
+    instructions = joined(args.instructions, "phase instructions")
+    phase = state.setdefault("phases", {}).get(phase_id)
+    if phase and phase["status"] not in {PLAN_REVIEW, "plan_failed"}:
+        die(f"cannot plan phase from status {phase['status']}")
+    if not phase:
+        phase = {
+            "phase_id": phase_id,
+            "title": args.title,
+            "instructions": instructions,
+            "chat_id": create_chat(),
+            "status": "created",
+            "plan_revision": 0,
+            "implementation_revision": 0,
+            "created_at": now_iso(),
+        }
+        state["phases"][phase_id] = phase
+        save_state(state)
+    else:
+        phase["title"] = args.title
+        phase["instructions"] = instructions
+    start_background_job(state, phase_id, "plan")
+
+
+def command_revise_plan(args: argparse.Namespace) -> None:
+    state = load_state(args.workflow_id)
+    phase = get_phase(state, args.phase_id)
+    if phase["status"] != PLAN_REVIEW:
+        die(f"revise-plan requires {PLAN_REVIEW}, got {phase['status']}")
+    start_background_job(
+        state,
+        args.phase_id,
+        "revise-plan",
+        feedback=joined(args.feedback, "plan feedback"),
+    )
+
+
+def command_approve_plan(args: argparse.Namespace) -> None:
+    state = load_state(args.workflow_id)
+    phase = get_phase(state, args.phase_id)
+    if phase["status"] != PLAN_REVIEW:
+        die(f"approve-plan requires {PLAN_REVIEW}, got {phase['status']}")
+    phase["status"] = PLAN_APPROVED
+    phase["plan_approved_at"] = now_iso()
+    save_state(state)
+    emit_event(
+        state, "phase_plan_approved", phase_id=args.phase_id, actionable=False
+    )
+    print(
+        f"WORKFLOW_EVENT phase_plan_approved workflow={state['workflow_id']} "
+        f"phase={args.phase_id}"
+    )
+
+
+def command_implement(args: argparse.Namespace) -> None:
+    state = load_state(args.workflow_id)
+    phase = get_phase(state, args.phase_id)
+    if phase["status"] != PLAN_APPROVED:
+        die(f"implement requires {PLAN_APPROVED}, got {phase['status']}")
+    if not (workspace(state) / phase["plan_file"]).is_file():
+        die(f"phase plan is missing: {phase['plan_file']}")
+    start_background_job(state, args.phase_id, "implement")
+
+
+def command_fix(args: argparse.Namespace) -> None:
+    state = load_state(args.workflow_id)
+    phase = get_phase(state, args.phase_id)
+    if phase["status"] not in {IMPLEMENTATION_REVIEW, USER_TEST}:
+        die(
+            f"fix requires {IMPLEMENTATION_REVIEW} or {USER_TEST}, "
+            f"got {phase['status']}"
+        )
+    start_background_job(
+        state,
+        args.phase_id,
+        "fix",
+        feedback=joined(args.feedback, "implementation feedback"),
+    )
+
+
+def command_commit_phase(args: argparse.Namespace) -> None:
+    state = load_state(args.workflow_id)
+    phase = get_phase(state, args.phase_id)
+    if phase["status"] != IMPLEMENTATION_REVIEW:
+        die(f"commit-phase requires {IMPLEMENTATION_REVIEW}, got {phase['status']}")
+    worktree = workspace(state)
+    if not git_dirty(worktree):
+        die("phase has no changes to commit")
+    current = fingerprint(worktree)
+    expected = phase.get("result_fingerprint")
+    if expected and current != expected:
+        die("worktree changed after Cursor finished; review the new diff first")
+
+    run(["git", "add", "-A"], cwd=worktree)
+    message = args.message or f"{args.phase_id}: {phase['title']}"
+    run(["git", "commit", "-m", message], cwd=worktree)
+    commit = run(["git", "rev-parse", "HEAD"], cwd=worktree).stdout.strip()
+    phase["status"] = USER_TEST
+    phase["commit"] = commit
+    phase.setdefault("commits", []).append(commit)
+    phase["committed_at"] = now_iso()
+    phase["result_fingerprint"] = fingerprint(worktree)
+    save_state(state)
+    emit_event(
+        state,
+        "phase_committed_for_user_test",
+        phase_id=args.phase_id,
+        details={"commit": commit},
+        actionable=False,
+    )
+    print(
+        "WORKFLOW_EVENT phase_committed_for_user_test "
+        f"workflow={state['workflow_id']} phase={args.phase_id} commit={commit}"
+    )
+
+
+def command_accept_test(args: argparse.Namespace) -> None:
+    state = load_state(args.workflow_id)
+    phase = get_phase(state, args.phase_id)
+    if phase["status"] != USER_TEST:
+        die(f"accept-test requires {USER_TEST}, got {phase['status']}")
+    phase["status"] = COMPLETED
+    phase["completed_at"] = now_iso()
+    save_state(state)
+    emit_event(state, "phase_completed", phase_id=args.phase_id, actionable=False)
+    print(
+        f"WORKFLOW_EVENT phase_completed workflow={state['workflow_id']} "
+        f"phase={args.phase_id}"
+    )
+
+
+def command_status(args: argparse.Namespace) -> None:
+    state = load_state(args.workflow_id)
+    print(f"workflow: {state['workflow_id']}")
+    print(f"master:   {state['master_plan']}")
+    print(f"branch:   {state['branch']}")
+    print(f"worktree: {state['worktree']}")
+    print(f"mode:     {state['mode']}")
+    print(f"status:   {state['status']}")
+    if not state.get("phases"):
+        print("phases:   none")
+        return
+    print("\nPHASE\tSTATUS\tPLAN\tIMPL\tCOMMIT\tCHAT")
+    for phase_id, phase in sorted(state["phases"].items()):
+        print(
+            f"{phase_id}\t{phase['status']}\t{phase['plan_revision']}\t"
+            f"{phase['implementation_revision']}\t"
+            f"{phase.get('commit', '-')[:12]}\t{phase['chat_id']}"
+        )
+
+
+def command_show_plan(args: argparse.Namespace) -> None:
+    state = load_state(args.workflow_id)
+    phase = get_phase(state, args.phase_id)
+    path = workspace(state) / phase["plan_file"]
+    if not path.is_file():
+        die(f"phase plan is missing: {path}")
+    print(path.read_text(encoding="utf-8"), end="")
+
+
+def command_show_result(args: argparse.Namespace) -> None:
+    state = load_state(args.workflow_id)
+    phase = get_phase(state, args.phase_id)
+    path_value = phase.get("last_result")
+    if not path_value:
+        die("phase has no implementation result")
+    path = Path(path_value)
+    if not path.is_file():
+        die(f"implementation result is missing: {path}")
+    print(path.read_text(encoding="utf-8"), end="")
+
+
+def find_pending_question(
+    *,
+    question_id: str | None = None,
+    telegram_message_id: int | None = None,
+) -> tuple[dict[str, Any], str, dict[str, Any]] | None:
+    if not STATE_ROOT.is_dir():
+        return None
+    for path in STATE_ROOT.glob("*/workflow.json"):
+        state = json.loads(path.read_text(encoding="utf-8"))
+        for phase_id, phase in state.get("phases", {}).items():
+            pending = phase.get("pending_question")
+            if not pending:
+                continue
+            if question_id and pending.get("question_id") == question_id:
+                return state, phase_id, phase
+            if (
+                telegram_message_id is not None
+                and pending.get("telegram_message_id") == telegram_message_id
+            ):
+                return state, phase_id, phase
+    return None
+
+
+def handle_user_answer(
+    state: dict[str, Any],
+    phase_id: str,
+    phase: dict[str, Any],
+    answer: str,
+    telegram_update_id: int,
+) -> None:
+    pending = phase["pending_question"]
+    pending["answered_at"] = now_iso()
+    pending["answer"] = answer
+    pending["telegram_update_id"] = telegram_update_id
+    phase["last_user_answer"] = {
+        "question_id": pending["question_id"],
+        "answer": answer,
+        "answered_at": pending["answered_at"],
+    }
+    save_state(state)
+
+    if pending["target"] == "cursor":
+        start_background_job(
+            state,
+            phase_id,
+            "answer",
+            feedback=answer,
+        )
+        notify_telegram(
+            f"Ответ получен и передан Cursor\n"
+            f"Workflow: {state['workflow_id']}\n"
+            f"Phase: {phase_id}\n"
+            f"Question ID: {pending['question_id']}"
+        )
+        return
+
+    phase.pop("pending_question", None)
+    phase["status"] = pending["previous_status"]
+    save_state(state)
+    emit_event(
+        state,
+        "user_answer_received",
+        phase_id=phase_id,
+        details={
+            "question_id": pending["question_id"],
+            "question": pending["question"],
+            "answer": answer,
+            "target": "codex",
+        },
+    )
+
+
+def command_telegram_poll(_: argparse.Namespace) -> None:
+    config = telegram_config()
+    if not config:
+        print("TELEGRAM_NOT_CONFIGURED")
+        return
+    _, configured_chat_id = config
+    configured_user_id = os.environ.get(
+        "CURSOR_WORKFLOW_TELEGRAM_USER_ID", ""
+    ).strip()
+    telegram_state_path = STATE_ROOT / "telegram.json"
+    telegram_state = (
+        json.loads(telegram_state_path.read_text(encoding="utf-8"))
+        if telegram_state_path.is_file()
+        else {"offset": 0}
+    )
+    payload = telegram_api(
+        "getUpdates",
+        {
+            "offset": str(int(telegram_state.get("offset", 0))),
+            "timeout": "0",
+            "allowed_updates": json.dumps(["message"]),
+        },
+    )
+    if not payload:
+        print("TELEGRAM_POLL_FAILED")
+        return
+
+    handled = 0
+    ignored = 0
+    for update in payload.get("result", []):
+        update_id = int(update["update_id"])
+        telegram_state["offset"] = max(
+            int(telegram_state.get("offset", 0)), update_id + 1
+        )
+        message = update.get("message") or {}
+        chat_id = str((message.get("chat") or {}).get("id", ""))
+        user_id = str((message.get("from") or {}).get("id", ""))
+        text = str(message.get("text", "")).strip()
+        if (
+            chat_id != configured_chat_id
+            or (configured_user_id and user_id != configured_user_id)
+            or not text
+        ):
+            ignored += 1
+            continue
+
+        match = re.match(r"^/answer\s+(\S+)\s+(.+)$", text, re.DOTALL)
+        found = None
+        answer = text
+        if match:
+            found = find_pending_question(question_id=match.group(1))
+            answer = match.group(2).strip()
+        else:
+            reply = message.get("reply_to_message") or {}
+            reply_message_id = reply.get("message_id")
+            if reply_message_id is not None:
+                found = find_pending_question(
+                    telegram_message_id=int(reply_message_id)
+                )
+        if not found:
+            ignored += 1
+            continue
+        state, phase_id, phase = found
+        handle_user_answer(state, phase_id, phase, answer, update_id)
+        handled += 1
+
+    telegram_state_path.parent.mkdir(parents=True, exist_ok=True)
+    telegram_state_path.write_text(
+        json.dumps(telegram_state, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    print(f"TELEGRAM_POLLED handled={handled} ignored={ignored}")
+
+
+def command_ask_user(args: argparse.Namespace) -> None:
+    state = load_state(args.workflow_id)
+    phase = get_phase(state, args.phase_id)
+    if phase.get("pending_question"):
+        die(f"phase already has pending question: {phase['pending_question']['question_id']}")
+    if phase.get("active_job"):
+        die("cannot ask a manual question while Cursor job is active")
+    question = {
+        "question": joined(args.question, "question"),
+        "options": args.option or [],
+        "reason": args.reason or "",
+    }
+    resume_action = args.resume_action if args.target == "cursor" else None
+    if args.target == "cursor" and not resume_action:
+        die("--resume-action is required for target=cursor")
+    pending = create_question(
+        state,
+        args.phase_id,
+        target=args.target,
+        question=question,
+        resume_action=resume_action,
+        previous_status=phase["status"],
+    )
+    print(
+        f"WORKFLOW_EVENT input_required workflow={state['workflow_id']} "
+        f"phase={args.phase_id} question_id={pending['question_id']}"
+    )
+
+
+def command_answer_question(args: argparse.Namespace) -> None:
+    found = find_pending_question(question_id=args.question_id)
+    if not found:
+        die(f"pending question not found: {args.question_id}")
+    state, phase_id, phase = found
+    handle_user_answer(
+        state,
+        phase_id,
+        phase,
+        joined(args.answer, "answer"),
+        telegram_update_id=-1,
+    )
+    print(
+        f"WORKFLOW_EVENT user_answer_received workflow={state['workflow_id']} "
+        f"phase={phase_id} question_id={args.question_id}"
+    )
+
+
+def command_next_event(args: argparse.Namespace) -> None:
+    reconcile_dead_jobs()
+    pending = events_dir("pending")
+    claimed = events_dir("claimed")
+    cutoff = now() - timedelta(minutes=args.stale_minutes)
+    for path in claimed.glob("*.json"):
+        event = json.loads(path.read_text(encoding="utf-8"))
+        claimed_at = datetime.fromisoformat(event["claimed_at"])
+        if claimed_at < cutoff:
+            event.pop("claimed_at", None)
+            target = pending / path.name
+            target.write_text(
+                json.dumps(event, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            path.unlink()
+
+    candidates = sorted(pending.glob("*.json"))
+    if not candidates:
+        print("NO_EVENTS")
+        return
+    path = candidates[0]
+    event = json.loads(path.read_text(encoding="utf-8"))
+    if args.claim:
+        event["claimed_at"] = now_iso()
+        target = claimed / path.name
+        target.write_text(
+            json.dumps(event, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        path.unlink()
+    print(json.dumps(event, ensure_ascii=False))
+
+
+def command_ack_event(args: argparse.Namespace) -> None:
+    source = events_dir("claimed") / f"{args.event_id}.json"
+    if not source.is_file():
+        die(f"claimed event not found: {args.event_id}")
+    event = json.loads(source.read_text(encoding="utf-8"))
+    event["acked_at"] = now_iso()
+    target = events_dir("processed") / source.name
+    target.write_text(
+        json.dumps(event, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    source.unlink()
+    print(f"WORKFLOW_EVENT event_acked event_id={args.event_id}")
+
+
+def command_list(_: argparse.Namespace) -> None:
+    if not STATE_ROOT.is_dir():
+        return
+    for path in sorted(STATE_ROOT.glob("*/workflow.json")):
+        state = json.loads(path.read_text(encoding="utf-8"))
+        print(
+            f"{state['workflow_id']}\t{state['status']}\t{state['branch']}\t"
+            f"{len(state.get('phases', {}))} phases"
+        )
+
+
+def command_project_info(_: argparse.Namespace) -> None:
+    print(f"project={ROOT}")
+    print(f"project_key={PROJECT_KEY}")
+    print(f"workflow_home={WORKFLOW_HOME}")
+    print(f"state_root={STATE_ROOT}")
+    print(f"worktrees_root={WORKTREES_ROOT}")
+    print(f"policy={POLICY_PATH}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Asynchronous Codex-led workflow for Cursor Agent"
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    init = sub.add_parser("init")
+    init.add_argument("workflow_id")
+    init.add_argument("master_plan")
+    init.add_argument("--base", default="HEAD")
+    init.add_argument("--branch")
+    init.set_defaults(func=command_init)
+
+    plan = sub.add_parser("phase-plan")
+    plan.add_argument("workflow_id")
+    plan.add_argument("phase_id")
+    plan.add_argument("title")
+    plan.add_argument("instructions", nargs=argparse.REMAINDER)
+    plan.set_defaults(func=command_phase_plan)
+
+    revise = sub.add_parser("revise-plan")
+    revise.add_argument("workflow_id")
+    revise.add_argument("phase_id")
+    revise.add_argument("feedback", nargs=argparse.REMAINDER)
+    revise.set_defaults(func=command_revise_plan)
+
+    approve = sub.add_parser("approve-plan")
+    approve.add_argument("workflow_id")
+    approve.add_argument("phase_id")
+    approve.set_defaults(func=command_approve_plan)
+
+    implement = sub.add_parser("implement")
+    implement.add_argument("workflow_id")
+    implement.add_argument("phase_id")
+    implement.set_defaults(func=command_implement)
+
+    fix = sub.add_parser("fix")
+    fix.add_argument("workflow_id")
+    fix.add_argument("phase_id")
+    fix.add_argument("feedback", nargs=argparse.REMAINDER)
+    fix.set_defaults(func=command_fix)
+
+    commit = sub.add_parser("commit-phase")
+    commit.add_argument("workflow_id")
+    commit.add_argument("phase_id")
+    commit.add_argument("--message")
+    commit.set_defaults(func=command_commit_phase)
+
+    accept = sub.add_parser("accept-test")
+    accept.add_argument("workflow_id")
+    accept.add_argument("phase_id")
+    accept.set_defaults(func=command_accept_test)
+
+    status = sub.add_parser("status")
+    status.add_argument("workflow_id")
+    status.set_defaults(func=command_status)
+
+    show_plan = sub.add_parser("show-plan")
+    show_plan.add_argument("workflow_id")
+    show_plan.add_argument("phase_id")
+    show_plan.set_defaults(func=command_show_plan)
+
+    show_result = sub.add_parser("show-result")
+    show_result.add_argument("workflow_id")
+    show_result.add_argument("phase_id")
+    show_result.set_defaults(func=command_show_result)
+
+    ask_user = sub.add_parser("ask-user")
+    ask_user.add_argument("workflow_id")
+    ask_user.add_argument("phase_id")
+    ask_user.add_argument("question", nargs=argparse.REMAINDER)
+    ask_user.add_argument("--target", choices=("codex", "cursor"), default="codex")
+    ask_user.add_argument("--option", action="append")
+    ask_user.add_argument("--reason")
+    ask_user.add_argument(
+        "--resume-action",
+        choices=("plan", "revise-plan", "implement", "fix"),
+    )
+    ask_user.set_defaults(func=command_ask_user)
+
+    telegram_poll = sub.add_parser("telegram-poll")
+    telegram_poll.set_defaults(func=command_telegram_poll)
+
+    answer_question = sub.add_parser("answer-question")
+    answer_question.add_argument("question_id")
+    answer_question.add_argument("answer", nargs=argparse.REMAINDER)
+    answer_question.set_defaults(func=command_answer_question)
+
+    next_event = sub.add_parser("next-event")
+    next_event.add_argument("--claim", action="store_true")
+    next_event.add_argument("--stale-minutes", type=int, default=60)
+    next_event.set_defaults(func=command_next_event)
+
+    ack = sub.add_parser("ack-event")
+    ack.add_argument("event_id")
+    ack.set_defaults(func=command_ack_event)
+
+    list_command = sub.add_parser("list")
+    list_command.set_defaults(func=command_list)
+
+    project_info = sub.add_parser("project-info")
+    project_info.set_defaults(func=command_project_info)
+
+    internal = sub.add_parser("_run-job")
+    internal.add_argument("workflow_id")
+    internal.add_argument("phase_id")
+    internal.add_argument(
+        "action", choices=("plan", "revise-plan", "implement", "fix", "answer")
+    )
+    internal.add_argument("--feedback")
+    internal.set_defaults(func=command_run_job)
+    return parser
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
