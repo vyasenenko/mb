@@ -8,7 +8,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.dev_auth import RequestContext
+from app.core.auth_context import RequestContext
 from app.core.enums import (
     ActorType,
     IntegrationDeliveryStatus,
@@ -51,9 +51,7 @@ async def _load_driver(
     return driver
 
 
-async def _load_warehouse(
-    session: AsyncSession, org_id: UUID, warehouse_id: UUID
-) -> Warehouse:
+async def _load_warehouse(session: AsyncSession, org_id: UUID, warehouse_id: UUID) -> Warehouse:
     result = await session.execute(
         select(Warehouse).where(
             Warehouse.organization_id == org_id,

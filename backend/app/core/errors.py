@@ -9,6 +9,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.core.security import clear_auth_cookies
 from app.schemas.errors import ErrorBody, ErrorEnvelope
 
 
@@ -21,11 +22,16 @@ class AppError(Exception):
         message: str,
         http_status: int = 400,
         details: dict[str, Any] | None = None,
+        *,
+        headers: dict[str, str] | None = None,
+        clear_auth_cookies: bool = False,
     ) -> None:
         self.code = code
         self.message = message
         self.http_status = http_status
         self.details = details or {}
+        self.headers = headers or {}
+        self.clear_auth_cookies = clear_auth_cookies
         super().__init__(message)
 
 
@@ -56,14 +62,19 @@ def _json_safe(value: Any) -> Any:
 
 
 async def app_error_handler(request: Request, exc: AppError) -> JSONResponse:
-    return _error_response(
-        request, exc.code, exc.message, exc.http_status, exc.details
-    )
+    response = _error_response(request, exc.code, exc.message, exc.http_status, exc.details)
+    if exc.clear_auth_cookies:
+        clear_auth_cookies(response)
+    for key, value in exc.headers.items():
+        response.headers[key] = value
+    if exc.http_status == 429:
+        retry_after = exc.details.get("retry_after")
+        if retry_after is not None:
+            response.headers["Retry-After"] = str(retry_after)
+    return response
 
 
-async def http_exception_handler(
-    request: Request, exc: StarletteHTTPException
-) -> JSONResponse:
+async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
     return _error_response(
         request,
         code="http.error",

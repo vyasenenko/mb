@@ -64,10 +64,14 @@ async def test_submission_without_integration(client, no_integration_org, db_ses
     assert await _count(db_session, IntegrationDelivery) == 0
     assert await _count(db_session, OutboxMessage) == 0
     events = (
-        await db_session.execute(
-            select(PickupEvent).where(PickupEvent.event_type == "integration.not_configured")
+        (
+            await db_session.execute(
+                select(PickupEvent).where(PickupEvent.event_type == "integration.not_configured")
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     assert len(events) == 1
 
 
@@ -94,12 +98,16 @@ async def test_event_source_is_mobile_for_driver(client, primary_org, db_session
     pickup_id = response.json()["id"]
     db_session.expire_all()
     events = (
-        await db_session.execute(
-            select(PickupEvent).where(
-                PickupEvent.pickup_request_id == uuid.UUID(pickup_id),
-                PickupEvent.event_type == "pickup.submitted",
+        (
+            await db_session.execute(
+                select(PickupEvent).where(
+                    PickupEvent.pickup_request_id == uuid.UUID(pickup_id),
+                    PickupEvent.event_type == "pickup.submitted",
+                )
             )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     assert len(events) == 1
     assert events[0].source == "mobile"

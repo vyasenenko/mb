@@ -57,6 +57,7 @@ class OrganizationMembership(Base):
     __table_args__ = (
         UniqueConstraint("organization_id", "user_id", name="uq_org_memberships_org_user"),
         UniqueConstraint("id", "organization_id", name="uq_org_memberships_id_org"),
+        UniqueConstraint("id", "organization_id", "user_id", name="uq_org_memberships_id_org_user"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)

@@ -257,15 +257,15 @@ seed-all-demos: ## [docker] Seed обе demo org (integration + no-integration)
 
 .PHONY: lint
 lint: ## [docker] ruff check + format --check (app + tests)
-	$(BACKEND_TEST_RUN) ruff check app tests && ruff format --check app tests
+	$(BACKEND_TEST_RUN) sh -c '$(BACKEND_TEST_ENV) && ruff check app tests && ruff format --check app tests'
 
 .PHONY: test
 test: ## [docker] pytest (pickup_test DB, needs postgres up)
-	$(BACKEND_TEST_RUN) pytest -q
+	$(BACKEND_TEST_RUN) sh -c '$(BACKEND_TEST_ENV) && pytest -q'
 
 .PHONY: test-quick
 test-quick: ## [docker] pytest без ruff (быстрее)
-	$(BACKEND_TEST_RUN) pytest -q --tb=short
+	$(BACKEND_TEST_RUN) sh -c '$(BACKEND_TEST_ENV) && pytest -q --tb=short'
 
 .PHONY: verify
 verify: lint test ## [docker] Полная Phase 01 verification: ruff + pytest

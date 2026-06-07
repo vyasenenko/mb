@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,6 +17,7 @@ from app.models.identity import (
     User,
 )
 from app.models.integration import IntegrationConnection
+from app.services.password import hash_password
 
 
 async def insert_org_bundle(
@@ -25,7 +27,7 @@ async def insert_org_bundle(
     email_prefix: str,
     with_integration: bool,
     with_counter: bool = True,
-) -> dict:
+) -> dict[str, Any]:
     org_id = uuid.uuid4()
     driver_profile_id = uuid.uuid4()
     warehouse_id = uuid.uuid4()
@@ -36,11 +38,22 @@ async def insert_org_bundle(
     email = f"{email_prefix}-{org_id.hex[:8]}@demo.local"
 
     session.add(
-        Organization(id=org_id, name=f"Org {slug_prefix}", slug=f"{slug_prefix}-{org_id.hex[:8]}")
+        Organization(
+            id=org_id,
+            name=f"Org {slug_prefix}",
+            slug=f"{slug_prefix}-{org_id.hex[:8]}",
+        )
     )
     await session.flush()
 
-    session.add(User(id=user_id, email=email, display_name="Driver"))
+    session.add(
+        User(
+            id=user_id,
+            email=email,
+            display_name="Driver",
+            password_hash=hash_password("DemoPass123!"),
+        )
+    )
     await session.flush()
 
     session.add(

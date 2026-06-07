@@ -42,6 +42,8 @@ KNOWN_EXTRA_KEYS = {
     "API_SECRET_KEY": "legacy: AI-agent internal secret; не используется pickup backend Phase 01",
     "PRIMARY_MODEL": "legacy: AI-agent LLM config; не используется pickup backend Phase 01",
     "FALLBACK_MODEL": "legacy: AI-agent LLM config; не используется pickup backend Phase 01",
+    "ELEVENLABS_DEFAULT_VOICE_ID": "legacy: media generation из AI-agent",
+}
 
 
 class Palette:

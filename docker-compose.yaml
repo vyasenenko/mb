@@ -9,7 +9,10 @@ services:
       - .env
     environment:
       - POSTGRES_HOST=postgres
+      - APP_ENVIRONMENT=development
       - DEV_AUTH_ENABLED=true
+      - DEMO_PASSWORD_UPGRADE_ENABLED=true
+      - JWT_SECRET=${JWT_SECRET:-local-dev-jwt-secret-with-32-byte-minimum-length}
       - S3_ENDPOINT_URL=http://minio:9000
     depends_on:
       postgres:

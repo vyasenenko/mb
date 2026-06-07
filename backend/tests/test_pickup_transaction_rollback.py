@@ -7,7 +7,7 @@ from decimal import Decimal
 import pytest
 from sqlalchemy import func, select
 
-from app.core.dev_auth import RequestContext
+from app.core.auth_context import DEV_SESSION_ID, RequestContext
 from app.models.identity import OrganizationRequestCounter
 from app.models.integration import IntegrationDelivery
 from app.models.outbox import OutboxMessage
@@ -40,6 +40,7 @@ async def test_injected_failure_rolls_back(db_session, primary_org):
         organization_id=primary_org["org_id"],
         role="driver",
         actor_type="driver",
+        session_id=DEV_SESSION_ID,
         correlation_id=uuid.uuid4(),
     )
 

@@ -1,8 +1,8 @@
 """Alembic migration cycle tests."""
 
-from alembic import command
 from alembic.config import Config
 
+from alembic import command
 from tests.conftest import TEST_DB_URL
 
 

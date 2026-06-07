@@ -16,6 +16,9 @@
       "keys": {
         "APP_ENVIRONMENT": "development",
         "DEV_AUTH_ENABLED": "true",
+        "JWT_SECRET": "dev-local-jwt-secret-32-bytes-min!!",
+        "DEMO_PASSWORD_UPGRADE_ENABLED": "true",
+        "AUTH_RATE_LIMIT_ENABLED": "true",
         "POSTGRES_PASSWORD": "devpassword",
         "POSTGRES_HOST": "localhost",
         "S3_ENDPOINT_URL": "http://minio:9000",

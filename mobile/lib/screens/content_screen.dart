@@ -193,7 +193,7 @@ class _ContentScreenState extends State<ContentScreen> {
   void _switchToChat(BuildContext context) {
     // Navigate to chat tab (index 0)
     final homeState = context.findAncestorStateOfType<State>();
-    if (homeState != null && homeState is dynamic) {
+    if (homeState != null) {
       // Simple approach: pop if pushed, or use callback
       Navigator.of(context).popUntil((route) => route.isFirst);
     }
@@ -268,7 +268,7 @@ class _SectionCard extends StatelessWidget {
               Container(
                 width: 56, height: 56,
                 decoration: BoxDecoration(
-                  color: const Color(0xFF3B82F6).withOpacity(0.15),
+                  color: const Color(0xFF3B82F6).withValues(alpha: 0.15),
                   borderRadius: BorderRadius.circular(14),
                 ),
                 child: Icon(icon, color: const Color(0xFF3B82F6), size: 28),

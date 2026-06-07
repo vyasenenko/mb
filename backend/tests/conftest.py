@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
+import subprocess
+import sys
 import uuid
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -20,14 +22,78 @@ os.environ.setdefault("POSTGRES_USER", "agent")
 os.environ.setdefault("POSTGRES_PASSWORD", "devpassword")
 os.environ["POSTGRES_DB"] = "pickup_test"
 os.environ["DEV_AUTH_ENABLED"] = "true"
+os.environ["JWT_SECRET"] = "test-jwt-secret-with-32-byte-minimum-length"
+os.environ["AUTH_RATE_LIMIT_ENABLED"] = "false"
+os.environ["DEMO_PASSWORD_UPGRADE_ENABLED"] = "true"
 
-from alembic import command  # noqa: E402
+# isort: split
+
 from alembic.config import Config  # noqa: E402
 
+from alembic import command  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.db.session import get_auth_session, get_session  # noqa: E402
 from app.main import app  # noqa: E402
+from app.models.identity import User  # noqa: E402
+from app.services.password import DEMO_PASSWORD, hash_password  # noqa: E402
 from tests.factories import insert_org_bundle  # noqa: E402
+
+
+async def login_user(
+    client: AsyncClient,
+    *,
+    email: str,
+    password: str = DEMO_PASSWORD,
+    organization_id: str | None = None,
+    platform: str = "mobile",
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"email": email, "password": password}
+    if organization_id:
+        payload["organization_id"] = organization_id
+    response = await client.post(
+        "/api/v1/auth/login",
+        json=payload,
+        headers={"X-Client-Platform": platform},
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    return {
+        "access_token": data["access_token"],
+        "refresh_token": data.get("refresh_token"),
+        "headers": {"Authorization": f"Bearer {data['access_token']}"},
+    }
+
+
+async def seed_user_with_password(
+    db_session: AsyncSession,
+    *,
+    org_id: uuid.UUID,
+    email: str,
+    role: str,
+    password: str = DEMO_PASSWORD,
+) -> User:
+    from app.models.identity import OrganizationMembership
+
+    user = User(
+        id=uuid.uuid4(),
+        email=email,
+        display_name=email.split("@")[0],
+        password_hash=hash_password(password),
+        is_active=True,
+    )
+    db_session.add(user)
+    await db_session.flush()
+    membership = OrganizationMembership(
+        id=uuid.uuid4(),
+        organization_id=org_id,
+        user_id=user.id,
+        role=role,
+        is_active=True,
+    )
+    db_session.add(membership)
+    await db_session.commit()
+    return user
+
 
 TEST_DB = "pickup_test"
 MAINTENANCE_URL = (
@@ -48,6 +114,10 @@ TRUNCATE_TABLES = [
     "pickup_attachments",
     "pickup_request_items",
     "pickup_requests",
+    "auth_rate_limit_buckets",
+    "auth_audit_events",
+    "organization_invitations",
+    "auth_refresh_sessions",
     "organization_request_counters",
     "reference_catalog_versions",
     "items",
@@ -60,16 +130,32 @@ TRUNCATE_TABLES = [
 ]
 
 
-async def _ensure_test_database() -> None:
-    engine = create_async_engine(MAINTENANCE_URL, isolation_level="AUTOCOMMIT")
-    async with engine.connect() as conn:
-        exists = await conn.execute(
-            text("SELECT 1 FROM pg_database WHERE datname = :name"),
-            {"name": TEST_DB},
+def _ensure_test_database() -> None:
+    """Create the test database in an isolated subprocess to avoid event-loop pollution."""
+    script = f"""
+import asyncio
+import asyncpg
+
+TEST_DB = {TEST_DB!r}
+
+async def main() -> None:
+    conn = await asyncpg.connect(
+        "postgresql://{settings.postgres_user}:{settings.postgres_password}"
+        "@{settings.postgres_host}:{settings.postgres_port}/postgres"
+    )
+    try:
+        exists = await conn.fetchval(
+            "SELECT 1 FROM pg_database WHERE datname = $1",
+            TEST_DB,
         )
-        if exists.scalar_one_or_none() is None:
-            await conn.execute(text(f'CREATE DATABASE "{TEST_DB}"'))
-    await engine.dispose()
+        if exists is None:
+            await conn.execute('CREATE DATABASE "' + TEST_DB + '"')
+    finally:
+        await conn.close()
+
+asyncio.run(main())
+"""
+    subprocess.run([sys.executable, "-c", script], check=True)
 
 
 def _run_alembic_upgrade() -> None:
@@ -85,7 +171,7 @@ async def _truncate_all(session: AsyncSession) -> None:
 
 @pytest.fixture(scope="session", autouse=True)
 def prepare_database() -> None:
-    asyncio.run(_ensure_test_database())
+    _ensure_test_database()
     _run_alembic_upgrade()
 
 
@@ -99,6 +185,37 @@ async def db_engine():
 @pytest_asyncio.fixture
 async def session_factory(db_engine):
     return async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def bind_app_db_session(db_engine, session_factory):
+    """Keep app.db.session on the same async engine/event loop as the test client."""
+    import app.db.session as app_db
+
+    previous_engine = app_db.engine
+    previous_factory = app_db.async_session
+    app_db.engine = db_engine
+    app_db.async_session = session_factory
+    yield
+    app_db.engine = previous_engine
+    app_db.async_session = previous_factory
+
+
+@pytest.fixture(autouse=True)
+def reset_mutable_auth_settings():
+    original = {
+        "auth_rate_limit_enabled": settings.auth_rate_limit_enabled,
+        "auth_rate_limit_login_max": settings.auth_rate_limit_login_max,
+        "refresh_reuse_grace_seconds": settings.refresh_reuse_grace_seconds,
+        "access_token_ttl_seconds": settings.access_token_ttl_seconds,
+        "jwt_clock_skew_seconds": settings.jwt_clock_skew_seconds,
+    }
+    yield
+    settings.auth_rate_limit_enabled = original["auth_rate_limit_enabled"]
+    settings.auth_rate_limit_login_max = original["auth_rate_limit_login_max"]
+    settings.refresh_reuse_grace_seconds = original["refresh_reuse_grace_seconds"]
+    settings.access_token_ttl_seconds = original["access_token_ttl_seconds"]
+    settings.jwt_clock_skew_seconds = original["jwt_clock_skew_seconds"]
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -130,7 +247,7 @@ async def client(session_factory) -> AsyncGenerator[AsyncClient, None]:
 
 
 @pytest_asyncio.fixture
-async def primary_org(db_session: AsyncSession) -> dict:
+async def primary_org(db_session: AsyncSession) -> dict[str, Any]:
     return await insert_org_bundle(
         db_session,
         slug_prefix="primary",
@@ -140,7 +257,7 @@ async def primary_org(db_session: AsyncSession) -> dict:
 
 
 @pytest_asyncio.fixture
-async def no_integration_org(db_session: AsyncSession) -> dict:
+async def no_integration_org(db_session: AsyncSession) -> dict[str, Any]:
     return await insert_org_bundle(
         db_session,
         slug_prefix="noint",
@@ -149,7 +266,10 @@ async def no_integration_org(db_session: AsyncSession) -> dict:
     )
 
 
-def pickup_payload(org: dict, client_request_id: uuid.UUID | None = None) -> dict:
+def pickup_payload(
+    org: dict[str, Any],
+    client_request_id: uuid.UUID | None = None,
+) -> dict[str, Any]:
     return {
         "client_request_id": str(client_request_id or uuid.uuid4()),
         "driver_profile_id": str(org["driver_profile_id"]),
@@ -169,7 +289,7 @@ def pickup_payload(org: dict, client_request_id: uuid.UUID | None = None) -> dic
     }
 
 
-def auth_headers(org: dict) -> dict[str, str]:
+def auth_headers(org: dict[str, Any]) -> dict[str, str]:
     return {
         "Authorization": f"Bearer dev:{org['email']}",
         "X-Organization-Id": str(org["org_id"]),

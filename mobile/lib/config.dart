@@ -1,14 +1,18 @@
-/// API configuration
-class ApiConfig {
-  // Change this to your backend URL
-  // For Android emulator: 10.0.2.2
-  // For iOS simulator: localhost
-  // For real device: your machine's local IP
-  static const String baseUrl = 'http://localhost:8000';
+/// API base URL for the mobile client.
+///
+/// On a physical device, `localhost` points to the phone itself, not your Mac.
+/// For local dev, set your machine's LAN IP via `--dart-define-from-file=env/dev.json`
+/// (see `env/dev.example.json`).
+const String apiBaseUrl = String.fromEnvironment(
+  'API_BASE_URL',
+  defaultValue: 'http://localhost:8000',
+);
 
-  static const String chatEndpoint = '$baseUrl/api/chat';
-  static const String conversationsEndpoint = '$baseUrl/api/conversations';
-  static const String uploadVideoEndpoint = '$baseUrl/api/upload/video';
-  static const String uploadVideosEndpoint = '$baseUrl/api/upload/videos';
-  static const String videosEndpoint = '$baseUrl/api/videos';
+/// Legacy API paths retained for obsolete screens pending Phase 09 cleanup.
+class ApiConfig {
+  static const String baseUrl = apiBaseUrl;
+  static const String chatEndpoint = '$baseUrl/api/v1/chat';
+  static const String conversationsEndpoint = '$baseUrl/api/v1/conversations';
+  static const String uploadVideoEndpoint = '$baseUrl/api/v1/upload/video';
+  static const String videosEndpoint = '$baseUrl/api/v1/videos';
 }

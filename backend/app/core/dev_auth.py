@@ -1,34 +1,14 @@
 """Provisional development authentication."""
 
-from dataclasses import dataclass
 from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.core.enums import ActorType, MembershipRole
+from app.core.auth_context import DEV_SESSION_ID, RequestContext, actor_type_for_role
 from app.core.errors import AppError
 from app.models.identity import OrganizationMembership, User
-
-
-@dataclass
-class RequestContext:
-    user_id: UUID
-    organization_id: UUID
-    role: str
-    actor_type: str
-    correlation_id: UUID
-
-
-def _actor_type_for_role(role: str) -> str:
-    mapping = {
-        MembershipRole.DRIVER: ActorType.DRIVER,
-        MembershipRole.OPERATOR: ActorType.OPERATOR,
-        MembershipRole.ORGANIZATION_ADMIN: ActorType.ORGANIZATION_ADMIN,
-        MembershipRole.AUDITOR: ActorType.AUDITOR,
-    }
-    return mapping.get(role, ActorType.OPERATOR)
 
 
 async def resolve_dev_context(
@@ -121,6 +101,7 @@ async def resolve_dev_context(
         user_id=user.id,
         organization_id=org_id,
         role=membership.role,
-        actor_type=_actor_type_for_role(membership.role),
+        actor_type=actor_type_for_role(membership.role),
+        session_id=DEV_SESSION_ID,
         correlation_id=correlation_id,
     )

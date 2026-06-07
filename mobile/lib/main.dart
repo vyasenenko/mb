@@ -1,60 +1,39 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
-import 'providers/chat_provider.dart';
-import 'providers/content_provider.dart';
+
+import 'providers/auth_provider.dart';
+import 'screens/login_screen.dart';
 import 'screens/home_screen.dart';
 
 void main() {
-  runApp(const AiAgentApp());
+  runApp(const PickupApp());
 }
 
-class AiAgentApp extends StatelessWidget {
-  const AiAgentApp({super.key});
+class PickupApp extends StatelessWidget {
+  const PickupApp({super.key});
 
   @override
   Widget build(BuildContext context) {
-    return MultiProvider(
-      providers: [
-        ChangeNotifierProvider(create: (_) => ChatProvider()),
-        ChangeNotifierProvider(create: (_) => ContentProvider()),
-      ],
+    return ChangeNotifierProvider(
+      create: (_) => AuthProvider()..bootstrap(),
       child: MaterialApp(
-        title: 'AI Agent',
-        debugShowCheckedModeBanner: false,
-        theme: ThemeData(
-          brightness: Brightness.dark,
-          scaffoldBackgroundColor: const Color(0xFF0A0A0A),
-          colorScheme: const ColorScheme.dark(
-            primary: Color(0xFF3B82F6),
-            surface: Color(0xFF141414),
-            onSurface: Color(0xFFEDEDED),
-          ),
-          appBarTheme: const AppBarTheme(
-            backgroundColor: Color(0xFF141414),
-            elevation: 0,
-          ),
-          cardTheme: CardTheme(
-            color: const Color(0xFF141414),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(16),
-              side: const BorderSide(color: Color(0xFF262626)),
-            ),
-          ),
-          inputDecorationTheme: InputDecorationTheme(
-            filled: true,
-            fillColor: const Color(0xFF141414),
-            border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(16),
-              borderSide: const BorderSide(color: Color(0xFF262626)),
-            ),
-            enabledBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(16),
-              borderSide: const BorderSide(color: Color(0xFF262626)),
-            ),
-          ),
-        ),
-        home: const HomeScreen(),
+        title: 'Pickup Operations',
+        theme: ThemeData(colorSchemeSeed: Colors.blue, useMaterial3: true),
+        home: const AuthGate(),
       ),
     );
+  }
+}
+
+class AuthGate extends StatelessWidget {
+  const AuthGate({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final auth = context.watch<AuthProvider>();
+    if (!auth.isAuthenticated || auth.loginRequired) {
+      return const LoginScreen();
+    }
+    return const HomeScreen();
   }
 }

@@ -9,12 +9,23 @@ build/
 *.egg
 .venv/
 venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+*.cover
+.hypothesis/
+*.log
 
 # Node
 node_modules/
 .next/
 out/
-.codex-workflow/
+*.tsbuildinfo
 
 # Environment
 .env
@@ -22,11 +33,17 @@ out/
 .env.*.local
 .env-backups/
 
-# IDE
+# IDE / editor
 .vscode/
 .idea/
+.cursor/
+.codex-workflow/
+*.iml
+*.ipr
+*.iws
 *.swp
 *.swo
+*~
 
 # OS
 .DS_Store
@@ -35,8 +52,54 @@ Thumbs.db
 # Docker
 docker-compose.override.yml
 
-# Data
+# Verification scratch (do not commit)
+.verify-report.sh
+.verify-report.txt
+
+# Data / local storage
 *.db
 *.sqlite3
 qdrant_storage/
 postgres_data/
+
+# Flutter / Dart
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+mobile/.dart_tool/
+mobile/.flutter-plugins-dependencies
+.pub-cache/
+.pub/
+**/coverage/
+app.*.symbols
+app.*.map.json
+
+# Flutter iOS
+**/ios/Pods/
+**/ios/.symlinks/
+**/ios/Flutter/ephemeral/
+**/ios/Flutter/.last_build_id
+**/ios/Flutter/Generated.xcconfig
+**/ios/Flutter/flutter_export_environment.sh
+**/ios/**/xcuserdata/
+**/ios/**/*.xcuserstate
+**/ios/**/*.xccheckout
+**/ios/**/*.moved-aside
+**/ios/**/*.hmap
+**/ios/**/*.ipa
+**/ios/**/*.dSYM
+**/ios/**/*.dSYM.zip
+**/ios/DerivedData/
+
+# Flutter Android
+**/android/.gradle/
+**/android/local.properties
+**/android/key.properties
+**/android/captures/
+**/android/.cxx/
+**/android/app/debug/
+**/android/app/profile/
+**/android/app/release/
+
+# Mobile local dev overrides (machine-specific LAN IP)
+mobile/env/dev.json

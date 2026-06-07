@@ -1,0 +1,32 @@
+# This file tracks properties of this Flutter project.
+# Used by Flutter tool to assess capabilities and perform upgrades etc.
+#
+# This file should be version controlled and should not be manually edited.
+
+version:
+  revision: "flutter_phase02_scaffold"
+  channel: "stable"
+
+project_type: app
+
+migration:
+  platforms:
+    - platform: root
+      create_revision: flutter_phase02_scaffold
+      base_revision: flutter_phase02_scaffold
+    - platform: android
+      create_revision: flutter_phase02_scaffold
+      base_revision: flutter_phase02_scaffold
+    - platform: ios
+      create_revision: flutter_phase02_scaffold
+      base_revision: flutter_phase02_scaffold
+
+  # User provided section
+
+  # List of Local paths (relative to this yaml) that are
+  # part of the project and should be tracked by the migration tool.
+  #
+  # If a path is listed here, it will be migrated to the new project structure.
+  unmanaged_files:
+    - 'lib/main.dart'
+    - 'lib/**'

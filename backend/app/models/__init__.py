@@ -1,5 +1,11 @@
 """SQLAlchemy domain models."""
 
+from app.models.auth import (
+    AuthAuditEvent,
+    AuthRateLimitBucket,
+    AuthRefreshSession,
+    OrganizationInvitation,
+)
 from app.models.catalog import Item, Project, ReferenceCatalogVersion, Warehouse
 from app.models.identity import (
     DriverProfile,
@@ -19,10 +25,14 @@ from app.models.pickup import (
 )
 
 __all__ = [
+    "AuthAuditEvent",
+    "AuthRateLimitBucket",
+    "AuthRefreshSession",
     "DriverProfile",
     "IntegrationConnection",
     "IntegrationDelivery",
     "Item",
+    "OrganizationInvitation",
     "Organization",
     "OrganizationMembership",
     "OrganizationRequestCounter",

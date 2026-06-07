@@ -6,10 +6,10 @@ from fastapi import APIRouter, Depends, Header, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.dependencies import get_request_context
-from app.core.dev_auth import RequestContext
+from app.core.auth_context import RequestContext
 from app.core.enums import IntegrationDeliveryStatus
 from app.core.errors import AppError
+from app.core.permissions import require_permission
 from app.db.session import get_session
 from app.models.integration import IntegrationDelivery
 from app.schemas.pickup import PickupEventResponse, PickupResponse, PickupSubmitRequest
@@ -23,9 +23,7 @@ from app.services.pickup_submission import build_pickup_response, submit_pickup_
 router = APIRouter(tags=["pickup-requests"])
 
 
-def _validate_idempotency_key(
-    idempotency_key: str | None, client_request_id: UUID
-) -> None:
+def _validate_idempotency_key(idempotency_key: str | None, client_request_id: UUID) -> None:
     if not idempotency_key:
         raise AppError(
             code="pickup.idempotency_key_required",
@@ -48,9 +46,7 @@ def _validate_idempotency_key(
         )
 
 
-async def _pickup_response_for(
-    session: AsyncSession, pickup_id: UUID, pickup
-) -> PickupResponse:
+async def _pickup_response_for(session: AsyncSession, pickup_id: UUID, pickup) -> PickupResponse:
     delivery_result = await session.execute(
         select(IntegrationDelivery).where(IntegrationDelivery.pickup_request_id == pickup_id)
     )
@@ -68,7 +64,7 @@ async def _pickup_response_for(
 async def create_pickup_request(
     payload: PickupSubmitRequest,
     response: Response,
-    ctx: RequestContext = Depends(get_request_context),
+    ctx: RequestContext = Depends(require_permission("pickup.submit")),
     session: AsyncSession = Depends(get_session),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> PickupResponse:
@@ -89,7 +85,7 @@ async def create_pickup_request(
 @router.get("/pickup-requests/by-client-id/{client_request_id}", response_model=PickupResponse)
 async def get_pickup_by_client_id(
     client_request_id: UUID,
-    ctx: RequestContext = Depends(get_request_context),
+    ctx: RequestContext = Depends(require_permission("pickup.read")),
     session: AsyncSession = Depends(get_session),
 ) -> PickupResponse:
     pickup = await find_pickup_by_client_id(session, ctx.organization_id, client_request_id)
@@ -105,7 +101,7 @@ async def get_pickup_by_client_id(
 @router.get("/pickup-requests/{pickup_request_id}", response_model=PickupResponse)
 async def get_pickup_request(
     pickup_request_id: UUID,
-    ctx: RequestContext = Depends(get_request_context),
+    ctx: RequestContext = Depends(require_permission("pickup.read")),
     session: AsyncSession = Depends(get_session),
 ) -> PickupResponse:
     pickup = await get_pickup_by_id(session, ctx.organization_id, pickup_request_id)
@@ -124,7 +120,7 @@ async def get_pickup_request(
 )
 async def get_pickup_events(
     pickup_request_id: UUID,
-    ctx: RequestContext = Depends(get_request_context),
+    ctx: RequestContext = Depends(require_permission("pickup.read")),
     session: AsyncSession = Depends(get_session),
 ) -> list[PickupEventResponse]:
     pickup = await get_pickup_by_id(session, ctx.organization_id, pickup_request_id)
@@ -135,6 +131,4 @@ async def get_pickup_events(
             http_status=404,
         )
     events = await list_pickup_events(session, ctx.organization_id, pickup_request_id)
-    return [
-        PickupEventResponse.model_validate(event, from_attributes=True) for event in events
-    ]
+    return [PickupEventResponse.model_validate(event, from_attributes=True) for event in events]
