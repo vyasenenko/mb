@@ -17,11 +17,33 @@ Manual one-time setup (required once per machine):
 
 ```bash
 .codex-workflow/workflow install-codex-automation pickup-platform
+.codex-workflow/workflow automation-doctor pickup-platform
+.codex-workflow/workflow install-codex-wake-launchagent pickup-platform
 ```
 
-This symlinks `~/.codex/automations/pickup-platform-automation` to
-`.codex-workflow/codex-automation/` inside the project. Codex sandbox can write
-the project copy; Codex Desktop reads the symlink in `~/.codex/automations/`.
+1. **Pin the Codex workflow thread** in Codex Desktop (Pin chat). Heartbeat
+   automations often do not run on unpinned threads — this is a known Codex bug.
+2. **Codex Desktop must stay open** with *Prevent sleep while running* enabled
+   (Settings → Desktop).
+3. **Symlink** `~/.codex/automations/pickup-platform-automation` → project copy.
+4. **LaunchAgent fallback** (recommended): `install-codex-wake-launchagent` runs
+   `codex exec resume` every 60s when the workflow is due. This works even when
+   Codex Desktop heartbeat scheduler is stuck.
+
+### Create heartbeat in Codex UI (most reliable first setup)
+
+Open the workflow thread in Codex Desktop, pin it, then ask:
+
+```text
+Create a thread heartbeat automation every 3 minutes attached to this thread.
+Prompt: run automation-tick pickup-platform first, obey stop_immediately in JSON.
+Use workspace /Users/yasenenko/Documents/MB.
+```
+
+Or paste the heartbeat block below when Codex drafts the automation.
+
+Python still syncs `automation.toml` and `codex-dev.db` on each dispatch, but
+Codex Desktop owns the scheduler — file writes alone are not enough.
 
 ## Heartbeat prompt (also embedded in automation.toml)
 

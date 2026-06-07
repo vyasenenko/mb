@@ -1906,6 +1906,7 @@ def sync_codex_automation(
     paused = automation.get("paused") or automation.get("stage") == "phase_done"
     status = "ACTIVE" if active and not paused else "PAUSED"
     rrule = f"FREQ=MINUTELY;INTERVAL={minutes}"
+    prompt = codex_automation_prompt(workflow_id)
     toml_content = build_codex_automation_toml(
         automation_id=automation_id,
         workflow_id=workflow_id,
@@ -1971,7 +1972,433 @@ def sync_codex_automation(
         f"id={automation_id} status={status} interval={minutes} "
         f"global_synced={result['global_synced']}"
     )
+    db_synced = sync_codex_automation_db(
+        automation_id=automation_id,
+        workflow_id=workflow_id,
+        prompt=prompt,
+        status=status,
+        rrule=rrule,
+        minutes=minutes,
+    )
+    result["db_synced"] = db_synced
     return result
+
+
+def codex_cli_path() -> Path | None:
+    candidates = [
+        Path("/Applications/Codex.app/Contents/Resources/codex"),
+        Path(os.environ.get("CODEX_CLI", "")).expanduser(),
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    from shutil import which
+
+    found = which("codex")
+    return Path(found) if found else None
+
+
+def codex_dev_db_path() -> Path:
+    return CODEX_HOME / "sqlite" / "codex-dev.db"
+
+
+def read_codex_global_state() -> dict[str, Any]:
+    path = CODEX_HOME / ".codex-global-state.json"
+    if not path.is_file():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return {}
+
+
+def codex_thread_pinned(thread_id: str) -> bool | None:
+    state = read_codex_global_state().get("electron-persisted-atom-state", {})
+    pinned = state.get("pinned-thread-ids")
+    if not isinstance(pinned, list):
+        return None
+    return thread_id in pinned
+
+
+def codex_thread_has_heartbeat_permissions(thread_id: str) -> bool:
+    state = read_codex_global_state().get("electron-persisted-atom-state", {})
+    perms = state.get("heartbeat-thread-permissions-by-id", {})
+    return isinstance(perms, dict) and thread_id in perms
+
+
+def read_codex_db_automation(automation_id: str) -> dict[str, Any] | None:
+    db_path = codex_dev_db_path()
+    if not db_path.is_file():
+        return None
+    import sqlite3
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute(
+            "SELECT id, status, next_run_at, last_run_at, rrule, cwds, updated_at "
+            "FROM automations WHERE id = ?",
+            (automation_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    return dict(row) if row else None
+
+
+def sync_codex_automation_db(
+    *,
+    automation_id: str,
+    workflow_id: str,
+    prompt: str,
+    status: str,
+    rrule: str,
+    minutes: int,
+) -> bool:
+    db_path = codex_dev_db_path()
+    if not db_path.is_file():
+        print(
+            "WORKFLOW_EVENT codex_automation_db_skipped reason=missing_db",
+            file=sys.stderr,
+        )
+        return False
+
+    import sqlite3
+
+    now_ms = int(time.time() * 1000)
+    next_run_ms = now_ms + minutes * 60 * 1000
+    cwds_json = json.dumps([str(ROOT)])
+    name = f"{workflow_id} workflow"
+    conn = sqlite3.connect(db_path)
+    try:
+        existing = conn.execute(
+            "SELECT id FROM automations WHERE id = ?", (automation_id,)
+        ).fetchone()
+        if existing:
+            conn.execute(
+                """
+                UPDATE automations
+                SET name = ?, prompt = ?, status = ?, rrule = ?, cwds = ?,
+                    next_run_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    name,
+                    prompt,
+                    status,
+                    rrule,
+                    cwds_json,
+                    next_run_ms,
+                    now_ms,
+                    automation_id,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO automations (
+                    id, name, prompt, status, next_run_at, last_run_at,
+                    cwds, rrule, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
+                """,
+                (
+                    automation_id,
+                    name,
+                    prompt,
+                    status,
+                    next_run_ms,
+                    cwds_json,
+                    rrule,
+                    now_ms,
+                    now_ms,
+                ),
+            )
+        conn.commit()
+    except sqlite3.Error as exc:
+        print(
+            f"WORKFLOW_EVENT codex_automation_db_failed error={exc}",
+            file=sys.stderr,
+        )
+        return False
+    finally:
+        conn.close()
+    print(
+        "WORKFLOW_EVENT codex_automation_db_synced "
+        f"id={automation_id} next_run_at={next_run_ms}"
+    )
+    return True
+
+
+def codex_wake_prompt(workflow_id: str) -> str:
+    cli = WORKFLOW_HOME / "workflow"
+    return (
+        "Workflow heartbeat wake. Run exactly one shell command first:\n"
+        f"{cli} --project {ROOT} automation-tick {workflow_id}\n\n"
+        "Read the JSON output and obey stop_immediately:\n"
+        "- NO_OP, SLEEP, DISPATCHED -> reply only 'sleep' or 'dispatched' and END.\n"
+        "- CODEX_TASK -> perform exactly ONE task from payload instructions, then END.\n"
+        "Never wait for Cursor. Never poll."
+    )
+
+
+def dispatch_codex_thread_wake(
+    state: dict[str, Any], workflow_id: str, *, background: bool = True
+) -> dict[str, Any]:
+    thread_id = os.environ.get("CURSOR_WORKFLOW_CODEX_THREAD_ID", "").strip()
+    if not thread_id:
+        die("CURSOR_WORKFLOW_CODEX_THREAD_ID is not configured")
+
+    cli = codex_cli_path()
+    if not cli:
+        die("Codex CLI not found; install Codex Desktop or set CODEX_CLI")
+
+    log_dir = STATE_ROOT / workflow_id / "codex-wake"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / f"wake-{now().strftime('%Y%m%dT%H%M%SZ')}.log"
+    command = [
+        str(cli),
+        "exec",
+        "-C",
+        str(ROOT),
+        "-s",
+        "workspace-write",
+        "resume",
+        thread_id,
+        codex_wake_prompt(workflow_id),
+    ]
+    env = os.environ.copy()
+    env.setdefault("CODEX_HOME", str(CODEX_HOME))
+
+    if background:
+        log_handle = log_path.open("ab")
+        process = subprocess.Popen(
+            command,
+            cwd=ROOT,
+            stdin=subprocess.DEVNULL,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            env=env,
+        )
+        log_handle.close()
+        automation = ensure_automation(state)
+        automation["last_codex_wake_at"] = now_iso()
+        automation["last_codex_wake_log"] = str(log_path)
+        save_state(state)
+        payload = {
+            "action": "CODEX_WAKE_DISPATCHED",
+            "pid": process.pid,
+            "log": str(log_path),
+            "thread_id": thread_id,
+        }
+        print(
+            f"WORKFLOW_EVENT codex_wake_dispatched workflow={workflow_id} "
+            f"pid={process.pid} log={log_path}"
+        )
+        return payload
+
+    result = subprocess.run(
+        command,
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    log_path.write_text(result.stdout + result.stderr, encoding="utf-8")
+    if result.returncode != 0:
+        die(result.stderr.strip() or result.stdout.strip() or "codex exec resume failed")
+    return {"action": "CODEX_WAKE_DONE", "log": str(log_path)}
+
+
+def build_automation_doctor_report(state: dict[str, Any]) -> dict[str, Any]:
+    workflow_id = state["workflow_id"]
+    automation = ensure_automation(state)
+    automation_id = codex_automation_id(workflow_id)
+    thread_id = os.environ.get("CURSOR_WORKFLOW_CODEX_THREAD_ID", "").strip()
+    toml_path = codex_automation_project_path()
+    global_path = codex_automation_global_dir(automation_id)
+    db_row = read_codex_db_automation(automation_id)
+    toml_meta = read_codex_automation_meta(automation_id)
+
+    issues: list[str] = []
+    recommendations: list[str] = []
+
+    if not thread_id:
+        issues.append("CURSOR_WORKFLOW_CODEX_THREAD_ID is not set in .cursor-workflow.env")
+    if not codex_cli_path():
+        issues.append("Codex CLI not found at /Applications/Codex.app/Contents/Resources/codex")
+
+    pinned = codex_thread_pinned(thread_id) if thread_id else None
+    if pinned is False:
+        issues.append(
+            f"Codex thread {thread_id} is not pinned. "
+            "Heartbeat automations often do not run until the thread is pinned."
+        )
+        recommendations.append(
+            "Open the workflow thread in Codex Desktop and pin it (Pin chat)."
+        )
+
+    if thread_id and not codex_thread_has_heartbeat_permissions(thread_id):
+        issues.append(
+            f"Thread {thread_id} has no heartbeat permissions in Codex Desktop."
+        )
+        recommendations.append(
+            "In the pinned thread, ask Codex to create a thread heartbeat automation "
+            "every 3 minutes using HEARTBEAT_PROMPT.md."
+        )
+
+    if not toml_path.is_file():
+        issues.append(f"Project automation.toml missing: {toml_path}")
+    if not global_path.is_symlink() and not global_path.is_dir():
+        issues.append(
+            f"Global automation link missing: {global_path}. "
+            f"Run: workflow install-codex-automation {workflow_id}"
+        )
+
+    if db_row:
+        db_next = db_row.get("next_run_at")
+        if db_next and db_next < int(time.time() * 1000):
+            issues.append(
+                "Codex Desktop DB next_run_at is in the past; scheduler may be stuck "
+                "(known heartbeat bug on macOS)."
+            )
+        if db_row.get("cwds") in ("[]", "", None):
+            issues.append("Codex Desktop DB cwds is empty; project path was not linked.")
+    else:
+        issues.append("Automation is missing from ~/.codex/sqlite/codex-dev.db")
+
+    recommendations.append(
+        "Reliable fallback: workflow install-codex-wake-launchagent pickup-platform "
+        "(runs codex exec resume on schedule; works even when Desktop heartbeat is stuck)."
+    )
+    recommendations.append(
+        "Codex Desktop must stay open; enable Settings -> Prevent sleep while running."
+    )
+
+    return {
+        "workflow_id": workflow_id,
+        "automation_id": automation_id,
+        "thread_id": thread_id or None,
+        "stage": automation.get("stage"),
+        "paused": automation.get("paused", False),
+        "next_wake_at": automation.get("next_wake_at"),
+        "toml_path": str(toml_path),
+        "global_path": str(global_path),
+        "toml_status": toml_meta.get("status"),
+        "toml_rrule": toml_meta.get("rrule"),
+        "db": db_row,
+        "thread_pinned": pinned,
+        "thread_has_heartbeat_permissions": (
+            codex_thread_has_heartbeat_permissions(thread_id) if thread_id else False
+        ),
+        "codex_cli": str(codex_cli_path()) if codex_cli_path() else None,
+        "issues": issues,
+        "recommendations": recommendations,
+        "healthy": not issues,
+    }
+
+
+def command_automation_doctor(args: argparse.Namespace) -> None:
+    state = load_state(args.workflow_id)
+    print(json.dumps(build_automation_doctor_report(state), ensure_ascii=False, indent=2))
+
+
+def command_codex_wake(args: argparse.Namespace) -> None:
+    state = load_state(args.workflow_id)
+    automation = ensure_automation(state)
+    if not automation.get("enabled", True):
+        print(json.dumps({"action": "SKIP", "reason": "automation_disabled"}))
+        return
+    if automation.get("paused"):
+        print(
+            json.dumps(
+                {
+                    "action": "SKIP",
+                    "reason": "automation_paused",
+                    "pause_reason": automation.get("pause_reason"),
+                }
+            )
+        )
+        return
+    if automation_should_sleep(automation) and not args.force:
+        print(
+            json.dumps(
+                {
+                    "action": "SKIP",
+                    "reason": "not_due",
+                    "wake_at": automation.get("next_wake_at"),
+                },
+                ensure_ascii=False,
+            )
+        )
+        return
+    payload = dispatch_codex_thread_wake(
+        state, args.workflow_id, background=not args.foreground
+    )
+    print(json.dumps(payload, ensure_ascii=False))
+
+
+def launchagent_label(workflow_id: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9.-]+", "-", workflow_id).strip("-")
+    return f"com.mb.{safe}.codex-wake"
+
+
+def launchagent_plist_path(workflow_id: str) -> Path:
+    return Path.home() / "Library" / "LaunchAgents" / f"{launchagent_label(workflow_id)}.plist"
+
+
+def build_launchagent_plist(workflow_id: str) -> str:
+    workflow_bin = WORKFLOW_HOME / "workflow"
+    label = launchagent_label(workflow_id)
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{workflow_bin}</string>
+    <string>--project</string>
+    <string>{ROOT}</string>
+    <string>codex-wake</string>
+    <string>{workflow_id}</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>60</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>{STATE_ROOT / workflow_id / "codex-wake" / "launchagent.log"}</string>
+  <key>StandardErrorPath</key>
+  <string>{STATE_ROOT / workflow_id / "codex-wake" / "launchagent.log"}</string>
+</dict>
+</plist>
+"""
+
+
+def command_install_codex_wake_launchagent(args: argparse.Namespace) -> None:
+    load_state(args.workflow_id)
+    path = launchagent_plist_path(args.workflow_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    wake_log = STATE_ROOT / args.workflow_id / "codex-wake"
+    wake_log.mkdir(parents=True, exist_ok=True)
+    path.write_text(build_launchagent_plist(args.workflow_id), encoding="utf-8")
+    uid = os.getuid()
+    label = launchagent_label(args.workflow_id)
+    subprocess.run(["launchctl", "bootout", f"gui/{uid}", str(path)], check=False)
+    subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(path)], check=True)
+    subprocess.run(["launchctl", "enable", f"gui/{uid}/{label}"], check=False)
+    print(f"WORKFLOW_EVENT codex_wake_launchagent_installed path={path}")
+
+
+def command_uninstall_codex_wake_launchagent(args: argparse.Namespace) -> None:
+    path = launchagent_plist_path(args.workflow_id)
+    uid = os.getuid()
+    if path.is_file():
+        subprocess.run(["launchctl", "bootout", f"gui/{uid}", str(path)], check=False)
+        path.unlink()
+    print(f"WORKFLOW_EVENT codex_wake_launchagent_removed path={path}")
 
 
 def command_install_codex_automation(args: argparse.Namespace) -> None:
@@ -2888,6 +3315,32 @@ def build_parser() -> argparse.ArgumentParser:
     install = sub.add_parser("install-codex-automation")
     install.add_argument("workflow_id")
     install.set_defaults(func=command_install_codex_automation)
+
+    doctor = sub.add_parser("automation-doctor")
+    doctor.add_argument("workflow_id")
+    doctor.set_defaults(func=command_automation_doctor)
+
+    codex_wake = sub.add_parser("codex-wake")
+    codex_wake.add_argument("workflow_id")
+    codex_wake.add_argument(
+        "--force",
+        action="store_true",
+        help="Wake Codex even if workflow next_wake_at has not elapsed",
+    )
+    codex_wake.add_argument(
+        "--foreground",
+        action="store_true",
+        help="Run codex exec resume in foreground (default: background)",
+    )
+    codex_wake.set_defaults(func=command_codex_wake)
+
+    install_wake = sub.add_parser("install-codex-wake-launchagent")
+    install_wake.add_argument("workflow_id")
+    install_wake.set_defaults(func=command_install_codex_wake_launchagent)
+
+    uninstall_wake = sub.add_parser("uninstall-codex-wake-launchagent")
+    uninstall_wake.add_argument("workflow_id")
+    uninstall_wake.set_defaults(func=command_uninstall_codex_wake_launchagent)
 
     notify = sub.add_parser("notify-summary")
     notify.add_argument("workflow_id")
