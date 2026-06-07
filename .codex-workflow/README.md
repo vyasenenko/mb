@@ -93,11 +93,11 @@ bootstrap -> wait_cursor_plan -> review_plan -> cooldown_after_approve
 
 ### Cursor jobs in user session
 
-`fix` / `implement` from Codex wake dispatch Cursor via `launchctl submit`
-into the GUI session (Keychain access). Feedback is written to a file, not
-passed on argv (avoids ARG_MAX).
+`fix` / `implement` from Codex wake dispatch Cursor via **launchctl asuser**
+(or osascript fallback) into the user GUI session — never via in-process Popen
+on macOS (that causes Keychain `-50` from Codex/Cursor sandbox).
 
-Set `CURSOR_WORKFLOW_JOB_LAUNCHER=local` to use plain `Popen` (dev/CI).
+Set `CURSOR_WORKFLOW_JOB_LAUNCHER=local` to use plain `Popen` (dev/CI only).
 
 ### Failure recovery
 

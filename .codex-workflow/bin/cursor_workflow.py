@@ -9,8 +9,11 @@ import hashlib
 import json
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -219,6 +222,98 @@ def write_feedback_file(
     return path
 
 
+def running_in_restricted_parent() -> bool:
+    if os.environ.get("CURSOR_WORKFLOW_IN_SANDBOX", "").strip() == "1":
+        return True
+    if os.environ.get("CURSOR_AGENT"):
+        return True
+    if os.environ.get("CODEX_SANDBOX") or os.environ.get("CODEX_IN_SANDBOX"):
+        return True
+    return False
+
+
+def job_python_executable() -> str:
+    for candidate in (
+        shutil.which("python3"),
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+        "/usr/bin/python3",
+    ):
+        if candidate and Path(candidate).is_file():
+            return candidate
+    return sys.executable
+
+
+def write_job_wrapper_script(
+    *,
+    log_path: Path,
+    pid_file: Path,
+    command: list[str],
+    env: dict[str, str],
+) -> Path:
+    exports = "\n".join(
+        f"export {key}={shlex.quote(value)}"
+        for key, value in sorted(env.items())
+        if key.startswith("CURSOR_WORKFLOW_")
+        or key in {"PATH", "HOME", "CODEX_HOME", "CODEX_CLI"}
+    )
+    cmd = " ".join(shlex.quote(part) for part in command)
+    wrapper = (
+        Path(tempfile.gettempdir())
+        / f"cursor-workflow-job-{os.getpid()}-{time.time_ns()}.sh"
+    )
+    wrapper.write_text(
+        "#!/bin/bash\n"
+        f"trap 'rm -f {shlex.quote(str(wrapper))}' EXIT\n"
+        f"echo $$ > {shlex.quote(str(pid_file))}\n"
+        f"exec >> {shlex.quote(str(log_path))} 2>&1\n"
+        f"echo \"WORKFLOW_EVENT job_wrapper_start pid=$$ log={log_path}\"\n"
+        f"{exports}\n"
+        f"cd {shlex.quote(str(ROOT))}\n"
+        f"exec {cmd}\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    return wrapper
+
+
+def dispatch_job_via_launchctl_asuser(wrapper: Path) -> bool:
+    uid = os.getuid()
+    shell_cmd = f"nohup {shlex.quote(str(wrapper))} > /dev/null 2>&1 &"
+    result = subprocess.run(
+        ["launchctl", "asuser", str(uid), "/bin/bash", "-lc", shell_cmd],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        log_workflow_event(
+            "job_launch_asuser_failed",
+            detail=result.stderr.strip() or result.stdout.strip(),
+        )
+        return False
+    return True
+
+
+def dispatch_job_via_osascript(wrapper: Path) -> bool:
+    applescript = (
+        f'do shell script "nohup {shlex.quote(str(wrapper))} > /dev/null 2>&1 &"'
+    )
+    result = subprocess.run(
+        ["osascript", "-e", applescript],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        log_workflow_event(
+            "job_launch_osascript_failed",
+            detail=result.stderr.strip() or result.stdout.strip(),
+        )
+        return False
+    return True
+
+
 def dispatch_job_in_user_session(
     *,
     workflow_id: str,
@@ -228,7 +323,7 @@ def dispatch_job_in_user_session(
     feedback_file: Path | None,
 ) -> int:
     command = [
-        sys.executable,
+        job_python_executable(),
         str(SCRIPT_PATH),
         "_run-job",
         workflow_id,
@@ -239,6 +334,8 @@ def dispatch_job_in_user_session(
         command.extend(["--feedback-file", str(feedback_file)])
 
     env = os.environ.copy()
+    env.setdefault("CURSOR_WORKFLOW_HOME", str(WORKFLOW_HOME))
+    env.setdefault("CURSOR_WORKFLOW_PROJECT", str(ROOT))
     launcher = env.get("CURSOR_WORKFLOW_JOB_LAUNCHER", "auto").strip().lower()
     pid_file = log_path.with_suffix(".pid")
     if pid_file.exists():
@@ -258,58 +355,33 @@ def dispatch_job_in_user_session(
         log_handle.close()
         return process.pid
 
-    runner = tracked_job_runner_path()
-    submit_env = [
-        "CURSOR_WORKFLOW_HOME=" + str(WORKFLOW_HOME),
-        "CURSOR_WORKFLOW_PROJECT=" + str(ROOT),
-        "CURSOR_WORKFLOW_JOB_PID_FILE=" + str(pid_file),
-    ]
-    submit_command = [
-        "launchctl",
-        "submit",
-        "-p",
-        f"gui/{os.getuid()}",
-        "--",
-        "/usr/bin/env",
-        *submit_env,
-        str(runner),
-        *command[2:],
-    ]
-    result = subprocess.run(
-        submit_command,
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
+    wrapper = write_job_wrapper_script(
+        log_path=log_path,
+        pid_file=pid_file,
+        command=command,
+        env=env,
     )
-    if result.returncode != 0:
-        detail = result.stderr.strip() or result.stdout.strip()
-        log_workflow_event(
-            "job_launch_submit_failed",
-            detail=detail,
-            fallback="local_popen",
-        )
-        log_handle = log_path.open("ab")
-        process = subprocess.Popen(
-            command,
-            cwd=ROOT,
-            stdin=subprocess.DEVNULL,
-            stdout=log_handle,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-            env=env,
-        )
-        log_handle.close()
-        return process.pid
+    launched = dispatch_job_via_launchctl_asuser(wrapper)
+    if not launched:
+        launched = dispatch_job_via_osascript(wrapper)
 
-    for _ in range(50):
+    if not launched:
+        die(
+            "failed to dispatch Cursor job into user session "
+            "(launchctl asuser and osascript both failed). "
+            "Run fix from Terminal: "
+            f".codex-workflow/workflow fix {workflow_id} {phase_id} \"...\""
+        )
+
+    for _ in range(100):
         if pid_file.is_file():
             try:
                 return int(pid_file.read_text(encoding="utf-8").strip())
             except ValueError:
                 pass
         time.sleep(0.05)
-    return os.getpid()
+    die("background job did not publish PID file after user-session dispatch")
+    return 0  # unreachable
 
 
 def automation_after_job_failed(
@@ -1087,6 +1159,8 @@ def cursor_command(
         "ask" if read_only else "run",
         "--format",
         "json",
+        "--sandbox",
+        "disabled",
         "--workspace",
         str(workspace(state)),
         "--chat-id",
@@ -1465,10 +1539,18 @@ def advance_automation_after_dispatch(
         f"stage={stage} wake_minutes={wake_minutes}"
     )
     if sync_result:
-        print(
-            f"WORKFLOW_EVENT codex_automation_scheduled "
-            f"status={sync_result['status']} rrule={sync_result['rrule']}"
-        )
+        if sync_result.get("deprecated"):
+            log_workflow_event(
+                "codex_automation_scheduled",
+                scheduler=sync_result.get("scheduler", "launchagent"),
+                interval_minutes=sync_result.get("interval_minutes"),
+            )
+        else:
+            print(
+                f"WORKFLOW_EVENT codex_automation_scheduled "
+                f"status={sync_result.get('status')} "
+                f"rrule={sync_result.get('rrule')}"
+            )
     return sync_result
 
 
