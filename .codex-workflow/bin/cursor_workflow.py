@@ -103,6 +103,17 @@ TICK_REASON_LABELS = {
     "waiting_for_fix": "ожидание исправлений от Cursor",
 }
 
+DISPATCH_STOP_RULE = (
+    "Dispatch rule (mandatory): fix, revise-plan, implement, and phase-plan print JSON "
+    'with "action":"DISPATCHED" and "stop_immediately":true. '
+    'Reply ONLY with the single word dispatched and END generation immediately. '
+    "Do NOT run notify-summary, automation-tick, status, or any other command in the "
+    "same wake. Do NOT read files after dispatch. Do NOT wait for Cursor. "
+    "Python sends Telegram automatically."
+)
+
+CURSOR_DISPATCH_COMMANDS = frozenset({"plan", "revise-plan", "implement", "fix"})
+
 
 def now() -> datetime:
     return datetime.now(timezone.utc)
@@ -115,6 +126,22 @@ def now_iso() -> str:
 def die(message: str) -> None:
     print(f"cursor_workflow: {message}", file=sys.stderr)
     raise SystemExit(1)
+
+
+def emit_cursor_dispatch_response(
+    state: dict[str, Any], phase_id: str, command: str
+) -> None:
+    payload = {
+        "action": "DISPATCHED",
+        "command": command,
+        "workflow_id": state["workflow_id"],
+        "phase_id": phase_id,
+        "stop_immediately": True,
+        "background": True,
+        "reply": "dispatched",
+    }
+    print(json.dumps(payload, ensure_ascii=False))
+    print("BACKGROUND=true stop_immediately=true")
 
 
 def git_root() -> Path:
@@ -1150,7 +1177,7 @@ def command_phase_plan(args: argparse.Namespace) -> None:
         phase["instructions"] = instructions
     automation_after_job_started(state, phase_id, "plan")
     start_background_job(state, phase_id, "plan")
-    print("BACKGROUND=true stop_immediately=true")
+    emit_cursor_dispatch_response(state, phase_id, "plan")
 
 
 def advance_automation_after_dispatch(
@@ -1254,7 +1281,7 @@ def command_revise_plan(args: argparse.Namespace) -> None:
         "revise-plan",
         feedback=joined(args.feedback, "plan feedback"),
     )
-    print("BACKGROUND=true stop_immediately=true")
+    emit_cursor_dispatch_response(state, args.phase_id, "revise-plan")
 
 
 def command_approve_plan(args: argparse.Namespace) -> None:
@@ -1295,7 +1322,7 @@ def command_implement(args: argparse.Namespace) -> None:
         die(f"phase plan is missing: {phase['plan_file']}")
     automation_after_job_started(state, args.phase_id, "implement")
     start_background_job(state, args.phase_id, "implement")
-    print("BACKGROUND=true stop_immediately=true")
+    emit_cursor_dispatch_response(state, args.phase_id, "implement")
 
 
 def command_fix(args: argparse.Namespace) -> None:
@@ -1313,7 +1340,7 @@ def command_fix(args: argparse.Namespace) -> None:
         "fix",
         feedback=joined(args.feedback, "implementation feedback"),
     )
-    print("BACKGROUND=true stop_immediately=true")
+    emit_cursor_dispatch_response(state, args.phase_id, "fix")
 
 
 def command_commit_phase(args: argparse.Namespace) -> None:
@@ -1799,7 +1826,8 @@ def codex_automation_prompt(workflow_id: str) -> str:
         "- NO_OP, SLEEP, DISPATCHED -> reply only sleep or dispatched and END generation.\n"
         "- CODEX_TASK -> perform exactly ONE task from payload instructions, then END.\n\n"
         "Never wait for Cursor. Never poll. Never read files unless CODEX_TASK lists them.\n"
-        "Commands fix, revise-plan, phase-plan, implement return in ~1s (BACKGROUND=true).\n"
+        "After fix/revise-plan/implement/phase-plan: output contains DISPATCHED JSON -> "
+        'reply only dispatched and END immediately. Do NOT run notify-summary in same wake.\n'
         "Automation scheduling is automatic on dispatch and when Cursor finishes."
     )
 
@@ -2136,7 +2164,8 @@ def codex_wake_prompt(workflow_id: str) -> str:
         "Read the JSON output and obey stop_immediately:\n"
         "- NO_OP, SLEEP, DISPATCHED -> reply only 'sleep' or 'dispatched' and END.\n"
         "- CODEX_TASK -> perform exactly ONE task from payload instructions, then END.\n"
-        "Never wait for Cursor. Never poll."
+        "- After fix/revise-plan/implement/phase-plan command: DISPATCHED JSON -> "
+        "reply only 'dispatched' and END. Never wait for Cursor."
     )
 
 
@@ -2687,6 +2716,7 @@ def build_codex_task(
         payload["threshold"] = automation.get("impl_quality_threshold", 9.5)
     if extra:
         payload.update(extra)
+    payload["dispatch_rule"] = DISPATCH_STOP_RULE
     return payload
 
 
@@ -2746,8 +2776,8 @@ def handle_automation_tick(state: dict[str, Any]) -> dict[str, Any]:
                 "bootstrap",
                 instructions=(
                     "Verify the master plan exists in the checkout. Start the first "
-                    "phase with phase-plan if needed. Call notify-summary with a short "
-                    "Russian summary, then STOP immediately after dispatch."
+                    "phase with phase-plan if needed. "
+                    f"{DISPATCH_STOP_RULE}"
                 ),
             )
         phase_id = sorted(state["phases"])[0]
@@ -2792,7 +2822,8 @@ def handle_automation_tick(state: dict[str, Any]) -> dict[str, Any]:
                 "review_plan",
                 instructions=(
                     "Read only read_paths. Score the plan 0-10. If < 10, run revise-plan "
-                    "with concrete feedback, then STOP. If 10, run approve-plan, then STOP."
+                    "with concrete feedback only, then obey dispatch rule. "
+                    "If 10, run approve-plan only, then STOP."
                 ),
             )
         if phase["status"] == PLAN_APPROVED:
@@ -2821,8 +2852,7 @@ def handle_automation_tick(state: dict[str, Any]) -> dict[str, Any]:
             "bootstrap",
             instructions=(
                 "Verify the master plan exists. If phase planning has not started, "
-                "run phase-plan. Call notify-summary with a short Russian summary, "
-                "then STOP immediately after dispatch."
+                f"run phase-plan only. {DISPATCH_STOP_RULE}"
             ),
         )
 
@@ -2849,8 +2879,8 @@ def handle_automation_tick(state: dict[str, Any]) -> dict[str, Any]:
                 "review_plan",
                 instructions=(
                     "Read only read_paths. Score the plan 0-10. If < 10, run revise-plan "
-                    "with concrete feedback and notify-summary (Russian), then STOP. "
-                    "If 10, run approve-plan, notify-summary, then STOP."
+                    "with concrete feedback only, then obey dispatch rule. "
+                    "If 10, run approve-plan only, then STOP."
                 ),
             )
         schedule_automation_wake(automation, 2)
@@ -2895,10 +2925,9 @@ def handle_automation_tick(state: dict[str, Any]) -> dict[str, Any]:
                 "review_implement",
                 instructions=(
                     "Read only read_paths and diff_paths. Score implementation 0-10. "
-                    "If score < threshold, run fix with concrete feedback and "
-                    "notify-summary (Russian), then STOP. If score >= threshold, "
-                    "run phase-ready with --score and --summary (Russian). "
-                    "STOP immediately after phase-ready."
+                    "If score < threshold, run fix with concrete feedback only, "
+                    f"then obey dispatch rule. If score >= threshold, run phase-ready "
+                    "with --score and --summary (Russian), then STOP."
                 ),
             )
         schedule_automation_wake(automation, 5)
@@ -2922,10 +2951,9 @@ def handle_automation_tick(state: dict[str, Any]) -> dict[str, Any]:
                 "review_implement",
                 instructions=(
                     "Read only read_paths and diff_paths. Score implementation 0-10. "
-                    "If score < threshold, run fix with concrete feedback and "
-                    "notify-summary (Russian), then STOP. If score >= threshold, "
-                    "run phase-ready with --score and --summary (Russian). "
-                    "STOP immediately after phase-ready."
+                    "If score < threshold, run fix with concrete feedback only, "
+                    f"then obey dispatch rule. If score >= threshold, run phase-ready "
+                    "with --score and --summary (Russian), then STOP."
                 ),
             )
         automation["stage"] = "wait_cursor_implement"
@@ -2965,10 +2993,9 @@ def handle_automation_tick(state: dict[str, Any]) -> dict[str, Any]:
                 "review_implement",
                 instructions=(
                     "Read only read_paths and diff_paths. Score implementation 0-10. "
-                    "If score < threshold, run fix with concrete feedback and "
-                    "notify-summary (Russian), then STOP. If score >= threshold, "
-                    "run phase-ready with --score and --summary (Russian). "
-                    "STOP immediately after phase-ready."
+                    "If score < threshold, run fix with concrete feedback only, "
+                    f"then obey dispatch rule. If score >= threshold, run phase-ready "
+                    "with --score and --summary (Russian), then STOP."
                 ),
             )
         schedule_automation_wake(automation, 5)
