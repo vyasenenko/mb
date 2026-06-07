@@ -32,16 +32,26 @@ Do not silently contradict a higher-priority source.
 
 ## Codex Automation Rules
 
-Codex runs via a thread automation heartbeat (2-minute interval). Each wake:
+Codex runs via LaunchAgent + `codex-wake` (60s poll). Each wake:
 
-1. Run `automation-tick WORKFLOW_ID` first.
+1. Run `automation-tick WORKFLOW_ID` first (via `scripts/workflow-job-runner.sh`).
 2. If the result is `NO_OP`, `SLEEP`, or `DISPATCHED` — stop immediately.
 3. If the result is `CODEX_TASK` — perform exactly one task, then stop.
 4. Never chain approve + implement, or fix + review, in the same wake.
 5. Read only files listed in the tick payload (`read_paths`, `diff_paths`).
-6. Always send a Russian `notify-summary` before stopping on dispatch or review.
+6. Do **not** run `notify-summary` after dispatch — Python sends Telegram automatically.
 
-After `phase-ready`, pause the thread automation in Codex UI.
+After `phase-ready`, automation pauses until the user commits and runs acceptance tests.
+
+When phase status is `phase_committed_pending_user_test`, automation-tick returns
+`NO_OP reason=awaiting_user_test` — do not start the next phase without an
+explicit `phase-plan` command from the user.
+
+### Pause and failure
+
+- Dispatch while `automation.paused` is rejected (terminal `--force` override only).
+- Job failure rolls stage back to `review_plan` / `review_implement`.
+- Three consecutive job failures trigger auto-pause and Telegram alert.
 
 ## Planning Standard
 

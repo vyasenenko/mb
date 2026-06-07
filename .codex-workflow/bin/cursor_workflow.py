@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -114,6 +115,19 @@ DISPATCH_STOP_RULE = (
 
 CURSOR_DISPATCH_COMMANDS = frozenset({"plan", "revise-plan", "implement", "fix"})
 
+CIRCUIT_BREAKER_THRESHOLD = 3
+
+JOB_FAIL_AUTOMATION_STAGE: dict[str, str] = {
+    "fix": "review_implement",
+    "implement": "review_implement",
+    "revise-plan": "review_plan",
+    "plan": "bootstrap",
+}
+
+FEEDBACK_FLAG_PATTERN = re.compile(
+    r"--(?:advance-stage|wake-minutes)\s+\S+"
+)
+
 
 def now() -> datetime:
     return datetime.now(timezone.utc)
@@ -126,6 +140,330 @@ def now_iso() -> str:
 def die(message: str) -> None:
     print(f"cursor_workflow: {message}", file=sys.stderr)
     raise SystemExit(1)
+
+
+def log_workflow_event(event: str, **fields: Any) -> None:
+    payload = {"event": event, **fields}
+    print(f"WORKFLOW_EVENT {json.dumps(payload, ensure_ascii=False)}")
+
+
+def validate_workflow_env(*required: str) -> None:
+    missing = [
+        key for key in required if not os.environ.get(key, "").strip()
+    ]
+    if missing:
+        die(f"missing required env: {', '.join(missing)}")
+
+
+def sanitize_codex_feedback(text: str) -> str:
+    cleaned = FEEDBACK_FLAG_PATTERN.sub("", text)
+    return " ".join(cleaned.split())
+
+
+def job_fail_automation_stage(action: str) -> str:
+    return JOB_FAIL_AUTOMATION_STAGE.get(action, "bootstrap")
+
+
+def ensure_dispatch_allowed(state: dict[str, Any], *, force: bool = False) -> None:
+    if force:
+        return
+    automation = state.get("automation") or {}
+    if automation.get("paused"):
+        reason = automation.get("pause_reason") or "paused"
+        die(f"automation is paused: {reason}")
+
+
+def tracked_job_runner_path() -> Path:
+    path = ROOT / "scripts" / "workflow-job-runner.sh"
+    if not path.is_file():
+        die(f"tracked job runner is missing: {path}")
+    return path
+
+
+def codex_wake_lock_path(workflow_id: str) -> Path:
+    path = STATE_ROOT / workflow_id / "codex-wake" / "codex-wake.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def acquire_codex_wake_lock(workflow_id: str) -> tuple[Any | None, bool]:
+    lock_path = codex_wake_lock_path(workflow_id)
+    handle = lock_path.open("a+", encoding="utf-8")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return None, False
+    handle.seek(0)
+    handle.write(str(os.getpid()))
+    handle.truncate()
+    handle.flush()
+    return handle, True
+
+
+def release_codex_wake_lock(handle: Any | None) -> None:
+    if handle is None:
+        return
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
+    except OSError:
+        pass
+
+
+def write_feedback_file(
+    state: dict[str, Any], phase_id: str, action: str, feedback: str
+) -> Path:
+    path = artifact_dir(state["workflow_id"], phase_id) / f"feedback-{action}.txt"
+    path.write_text(feedback, encoding="utf-8")
+    return path
+
+
+def dispatch_job_in_user_session(
+    *,
+    workflow_id: str,
+    phase_id: str,
+    action: str,
+    log_path: Path,
+    feedback_file: Path | None,
+) -> int:
+    command = [
+        sys.executable,
+        str(SCRIPT_PATH),
+        "_run-job",
+        workflow_id,
+        phase_id,
+        action,
+    ]
+    if feedback_file is not None:
+        command.extend(["--feedback-file", str(feedback_file)])
+
+    env = os.environ.copy()
+    launcher = env.get("CURSOR_WORKFLOW_JOB_LAUNCHER", "auto").strip().lower()
+    pid_file = log_path.with_suffix(".pid")
+    if pid_file.exists():
+        pid_file.unlink()
+
+    if launcher == "local" or sys.platform != "darwin":
+        log_handle = log_path.open("ab")
+        process = subprocess.Popen(
+            command,
+            cwd=ROOT,
+            stdin=subprocess.DEVNULL,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            env=env,
+        )
+        log_handle.close()
+        return process.pid
+
+    runner = tracked_job_runner_path()
+    submit_env = [
+        "CURSOR_WORKFLOW_HOME=" + str(WORKFLOW_HOME),
+        "CURSOR_WORKFLOW_PROJECT=" + str(ROOT),
+        "CURSOR_WORKFLOW_JOB_PID_FILE=" + str(pid_file),
+    ]
+    submit_command = [
+        "launchctl",
+        "submit",
+        "-p",
+        f"gui/{os.getuid()}",
+        "--",
+        "/usr/bin/env",
+        *submit_env,
+        str(runner),
+        *command[2:],
+    ]
+    result = subprocess.run(
+        submit_command,
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip()
+        log_workflow_event(
+            "job_launch_submit_failed",
+            detail=detail,
+            fallback="local_popen",
+        )
+        log_handle = log_path.open("ab")
+        process = subprocess.Popen(
+            command,
+            cwd=ROOT,
+            stdin=subprocess.DEVNULL,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            env=env,
+        )
+        log_handle.close()
+        return process.pid
+
+    for _ in range(50):
+        if pid_file.is_file():
+            try:
+                return int(pid_file.read_text(encoding="utf-8").strip())
+            except ValueError:
+                pass
+        time.sleep(0.05)
+    return os.getpid()
+
+
+def automation_after_job_failed(
+    state: dict[str, Any], phase_id: str, action: str, error: str
+) -> None:
+    automation = ensure_automation(state)
+    fail_stage = job_fail_automation_stage(action)
+    automation["stage"] = fail_stage
+    failures = int(automation.get("consecutive_job_failures") or 0) + 1
+    automation["consecutive_job_failures"] = failures
+    automation["last_failure"] = error
+    automation["last_failure_at"] = now_iso()
+    save_state(state)
+    notify_job_failed(state, phase_id, action, error)
+    if failures >= CIRCUIT_BREAKER_THRESHOLD:
+        automation["paused"] = True
+        automation["pause_reason"] = (
+            f"circuit_breaker:{failures}_consecutive_{action}_failures"
+        )
+        save_state(state)
+        notify_telegram(
+            format_summary_message(
+                state,
+                phase_id,
+                f"Automation auto-paused after {failures} consecutive "
+                f"{action} failures.\nReason: {error}\n"
+                "Run: workflow automation-resume after fixing the issue.",
+            )
+        )
+        log_workflow_event(
+            "circuit_breaker_tripped",
+            workflow_id=state["workflow_id"],
+            phase_id=phase_id,
+            action=action,
+            failures=failures,
+        )
+
+
+def reset_job_failure_counter(state: dict[str, Any]) -> None:
+    automation = ensure_automation(state)
+    if automation.get("consecutive_job_failures"):
+        automation["consecutive_job_failures"] = 0
+        automation.pop("last_failure", None)
+        automation.pop("last_failure_at", None)
+        save_state(state)
+
+
+def dispatch_cursor_job(
+    state: dict[str, Any],
+    phase_id: str,
+    action: str,
+    *,
+    feedback: str | None = None,
+    force: bool = False,
+) -> int:
+    ensure_dispatch_allowed(state, force=force)
+    phase = get_phase(state, phase_id)
+    job_path = artifact_dir(state["workflow_id"], phase_id) / "active-job.json"
+    if job_path.exists():
+        die(f"phase already has an active job: {job_path}")
+    if not phase.get("chat_id"):
+        die(f"phase {phase_id} has no chat_id")
+
+    previous_status = phase["status"]
+    running_status = {
+        "plan": "planning",
+        "revise-plan": "plan_revising",
+        "implement": "implementing",
+        "fix": "implementation_fixing",
+        "answer": "answering_question",
+    }[action]
+    baseline = fingerprint(workspace(state))
+    feedback_file: Path | None = None
+    if feedback:
+        feedback = sanitize_codex_feedback(feedback)
+        feedback_file = write_feedback_file(state, phase_id, action, feedback)
+
+    phase["status"] = running_status
+    phase["active_job"] = {
+        "action": action,
+        "phase_id": phase_id,
+        "started_at": now_iso(),
+        "baseline_fingerprint": baseline,
+    }
+    save_state(state)
+
+    log_path = artifact_dir(state["workflow_id"], phase_id) / (
+        f"{action}-{now().strftime('%Y%m%dT%H%M%SZ')}.log"
+    )
+    try:
+        pid = dispatch_job_in_user_session(
+            workflow_id=state["workflow_id"],
+            phase_id=phase_id,
+            action=action,
+            log_path=log_path,
+            feedback_file=feedback_file,
+        )
+    except Exception as exc:
+        phase["status"] = previous_status
+        phase.pop("active_job", None)
+        save_state(state)
+        notify_telegram(
+            format_summary_message(
+                state,
+                phase_id,
+                f"Failed to dispatch Cursor job ({action}): {exc}",
+            )
+        )
+        die(str(exc))
+
+    job = {
+        "pid": pid,
+        "action": action,
+        "phase_id": phase_id,
+        "started_at": now_iso(),
+        "log": str(log_path),
+        "baseline_fingerprint": baseline,
+    }
+    if feedback_file is not None:
+        job["feedback_file"] = str(feedback_file)
+    job_path.write_text(
+        json.dumps(job, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    automation_after_job_started(state, phase_id, action)
+    emit_event(
+        state,
+        f"{action}_started",
+        phase_id=phase_id,
+        details={"pid": pid, "log": str(log_path)},
+        actionable=False,
+        notify=False,
+    )
+    wake_minutes = state.get("automation", {}).get("wake_interval_minutes", 2)
+    if action in {"implement", "fix"}:
+        wake_minutes = 5
+    elif action in {"plan", "revise-plan"}:
+        wake_minutes = 2
+    notify_cursor_dispatch(
+        state,
+        phase_id,
+        action,
+        wake_minutes=wake_minutes,
+        log_path=str(log_path),
+        pid=pid,
+    )
+    log_workflow_event(
+        f"{action}_started",
+        workflow_id=state["workflow_id"],
+        phase_id=phase_id,
+        pid=pid,
+        background=True,
+    )
+    return pid
 
 
 def emit_cursor_dispatch_response(
@@ -771,7 +1109,7 @@ def parse_cursor_payload(raw: str) -> dict[str, Any]:
 
 
 def joined(parts: list[str], label: str) -> str:
-    text = " ".join(parts).strip()
+    text = sanitize_codex_feedback(" ".join(parts).strip())
     if not text:
         die(f"{label} is required")
     return text
@@ -783,88 +1121,10 @@ def start_background_job(
     action: str,
     *,
     feedback: str | None = None,
+    force: bool = False,
 ) -> None:
-    phase = get_phase(state, phase_id)
-    job_path = artifact_dir(state["workflow_id"], phase_id) / "active-job.json"
-    if job_path.exists():
-        die(f"phase already has an active job: {job_path}")
-
-    baseline = fingerprint(workspace(state))
-    phase["status"] = {
-        "plan": "planning",
-        "revise-plan": "plan_revising",
-        "implement": "implementing",
-        "fix": "implementation_fixing",
-        "answer": "answering_question",
-    }[action]
-    phase["active_job"] = {
-        "action": action,
-        "phase_id": phase_id,
-        "started_at": now_iso(),
-        "baseline_fingerprint": baseline,
-    }
-    save_state(state)
-
-    command = [
-        sys.executable,
-        str(Path(__file__).resolve()),
-        "_run-job",
-        state["workflow_id"],
-        phase_id,
-        action,
-    ]
-    if feedback:
-        command.extend(["--feedback", feedback])
-    log_path = artifact_dir(state["workflow_id"], phase_id) / (
-        f"{action}-{now().strftime('%Y%m%dT%H%M%SZ')}.log"
-    )
-    log_handle = log_path.open("ab")
-    process = subprocess.Popen(
-        command,
-        cwd=ROOT,
-        stdin=subprocess.DEVNULL,
-        stdout=log_handle,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-        env=os.environ.copy(),
-    )
-    log_handle.close()
-    job = {
-        "pid": process.pid,
-        "action": action,
-        "phase_id": phase_id,
-        "started_at": now_iso(),
-        "log": str(log_path),
-        "baseline_fingerprint": baseline,
-    }
-    job_path.write_text(
-        json.dumps(job, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    emit_event(
-        state,
-        f"{action}_started",
-        phase_id=phase_id,
-        details={"pid": process.pid, "log": str(log_path)},
-        actionable=False,
-        notify=False,
-    )
-    wake_minutes = state.get("automation", {}).get("wake_interval_minutes", 2)
-    if action in {"implement", "fix"}:
-        wake_minutes = 5
-    elif action in {"plan", "revise-plan"}:
-        wake_minutes = 2
-    notify_cursor_dispatch(
-        state,
-        phase_id,
-        action,
-        wake_minutes=wake_minutes,
-        log_path=str(log_path),
-        pid=process.pid,
-    )
-    print(
-        f"WORKFLOW_EVENT {action}_started workflow={state['workflow_id']} "
-        f"phase={phase_id} pid={process.pid} background=true"
+    dispatch_cursor_job(
+        state, phase_id, action, feedback=feedback, force=force
     )
 
 
@@ -1018,8 +1278,12 @@ def command_run_job(args: argparse.Namespace) -> None:
 
     state = load_state(args.workflow_id)
     phase = get_phase(state, args.phase_id)
+    feedback = args.feedback
+    if args.feedback_file:
+        feedback = Path(args.feedback_file).read_text(encoding="utf-8")
     try:
-        execute_job(state, args.phase_id, args.action, args.feedback)
+        execute_job(state, args.phase_id, args.action, feedback)
+        reset_job_failure_counter(state)
     except BaseException as exc:
         phase.pop("active_job", None)
         phase["status"] = {
@@ -1035,7 +1299,9 @@ def command_run_job(args: argparse.Namespace) -> None:
         phase["last_failure_at"] = now_iso()
         save_state(state)
         finish_job_file(state["workflow_id"], args.phase_id)
-        notify_job_failed(state, args.phase_id, args.action, str(exc))
+        automation_after_job_failed(
+            state, args.phase_id, args.action, str(exc)
+        )
         emit_event(
             state,
             f"{args.action}_failed",
@@ -1091,6 +1357,9 @@ def reconcile_dead_jobs() -> None:
             phase.pop("active_job", None)
             job_path.unlink()
             changed = True
+            automation_after_job_failed(
+                state, phase_id, action, phase["last_failure"]
+            )
             emit_event(
                 state,
                 f"{action}_failed",
@@ -1152,6 +1421,7 @@ def command_init(args: argparse.Namespace) -> None:
 
 
 def command_phase_plan(args: argparse.Namespace) -> None:
+    validate_workflow_env()
     state = load_state(args.workflow_id)
     master_path(state)
     phase_id = validate_id(args.phase_id, "PHASE_ID")
@@ -1175,8 +1445,9 @@ def command_phase_plan(args: argparse.Namespace) -> None:
     else:
         phase["title"] = args.title
         phase["instructions"] = instructions
-    automation_after_job_started(state, phase_id, "plan")
-    start_background_job(state, phase_id, "plan")
+    dispatch_cursor_job(
+        state, phase_id, "plan", force=args.force
+    )
     emit_cursor_dispatch_response(state, phase_id, "plan")
 
 
@@ -1255,6 +1526,7 @@ def automation_after_job_completed(
     advance_automation_after_dispatch(
         state, stage=review_stage, wake_minutes=minutes
     )
+    reset_job_failure_counter(state)
 
 
 def notify_job_failed(
@@ -1270,16 +1542,17 @@ def notify_job_failed(
 
 
 def command_revise_plan(args: argparse.Namespace) -> None:
+    validate_workflow_env()
     state = load_state(args.workflow_id)
     phase = get_phase(state, args.phase_id)
     if phase["status"] != PLAN_REVIEW:
         die(f"revise-plan requires {PLAN_REVIEW}, got {phase['status']}")
-    automation_after_job_started(state, args.phase_id, "revise-plan")
-    start_background_job(
+    dispatch_cursor_job(
         state,
         args.phase_id,
         "revise-plan",
         feedback=joined(args.feedback, "plan feedback"),
+        force=args.force,
     )
     emit_cursor_dispatch_response(state, args.phase_id, "revise-plan")
 
@@ -1314,18 +1587,21 @@ def command_approve_plan(args: argparse.Namespace) -> None:
 
 
 def command_implement(args: argparse.Namespace) -> None:
+    validate_workflow_env()
     state = load_state(args.workflow_id)
     phase = get_phase(state, args.phase_id)
     if phase["status"] != PLAN_APPROVED:
         die(f"implement requires {PLAN_APPROVED}, got {phase['status']}")
     if not (workspace(state) / phase["plan_file"]).is_file():
         die(f"phase plan is missing: {phase['plan_file']}")
-    automation_after_job_started(state, args.phase_id, "implement")
-    start_background_job(state, args.phase_id, "implement")
+    dispatch_cursor_job(
+        state, args.phase_id, "implement", force=args.force
+    )
     emit_cursor_dispatch_response(state, args.phase_id, "implement")
 
 
 def command_fix(args: argparse.Namespace) -> None:
+    validate_workflow_env()
     state = load_state(args.workflow_id)
     phase = get_phase(state, args.phase_id)
     if phase["status"] not in {IMPLEMENTATION_REVIEW, USER_TEST}:
@@ -1333,12 +1609,12 @@ def command_fix(args: argparse.Namespace) -> None:
             f"fix requires {IMPLEMENTATION_REVIEW} or {USER_TEST}, "
             f"got {phase['status']}"
         )
-    automation_after_job_started(state, args.phase_id, "fix")
-    start_background_job(
+    dispatch_cursor_job(
         state,
         args.phase_id,
         "fix",
         feedback=joined(args.feedback, "implementation feedback"),
+        force=args.force,
     )
     emit_cursor_dispatch_response(state, args.phase_id, "fix")
 
@@ -1396,6 +1672,9 @@ def command_accept_test(args: argparse.Namespace) -> None:
 
 def command_status(args: argparse.Namespace) -> None:
     state = load_state(args.workflow_id)
+    if args.json:
+        print(json.dumps(build_status_payload(state), ensure_ascii=False, indent=2))
+        return
     print(f"workflow: {state['workflow_id']}")
     print(f"master:   {state['master_plan']}")
     print(f"branch:   {state['branch']}")
@@ -1425,6 +1704,20 @@ def command_status(args: argparse.Namespace) -> None:
             f"{phase['implementation_revision']}\t"
             f"{phase.get('commit', '-')[:12]}\t{phase['chat_id']}"
         )
+
+
+def build_status_payload(state: dict[str, Any]) -> dict[str, Any]:
+    automation = state.get("automation") or {}
+    return {
+        "workflow_id": state["workflow_id"],
+        "master_plan": state["master_plan"],
+        "branch": state["branch"],
+        "worktree": state["worktree"],
+        "mode": state["mode"],
+        "status": state["status"],
+        "automation": automation,
+        "phases": state.get("phases", {}),
+    }
 
 
 def command_show_plan(args: argparse.Namespace) -> None:
@@ -1816,18 +2109,22 @@ def codex_automation_id(workflow_id: str) -> str:
 
 
 def codex_automation_prompt(workflow_id: str) -> str:
-    cli = WORKFLOW_HOME / "workflow"
+    runner = tracked_job_runner_path()
+    tick_cmd = (
+        f"CURSOR_WORKFLOW_HOME={WORKFLOW_HOME} "
+        f"CURSOR_WORKFLOW_PROJECT={ROOT} "
+        f"{runner} automation-tick {workflow_id}"
+    )
     return (
         f"You are the Codex tech lead for the {workflow_id} workflow.\n"
         f"Project root: {ROOT}\n"
         f"Run exactly one command first:\n"
-        f"{cli} --project {ROOT} automation-tick {workflow_id}\n\n"
+        f"{tick_cmd}\n\n"
         "Read JSON and obey stop_immediately:\n"
         "- NO_OP, SLEEP, DISPATCHED -> reply only sleep or dispatched and END generation.\n"
         "- CODEX_TASK -> perform exactly ONE task from payload instructions, then END.\n\n"
         "Never wait for Cursor. Never poll. Never read files unless CODEX_TASK lists them.\n"
-        "After fix/revise-plan/implement/phase-plan: output contains DISPATCHED JSON -> "
-        'reply only dispatched and END immediately. Do NOT run notify-summary in same wake.\n'
+        f"{DISPATCH_STOP_RULE}\n"
         "Automation scheduling is automatic on dispatch and when Cursor finishes."
     )
 
@@ -1909,6 +2206,22 @@ def sync_codex_automation(
     active: bool,
     interval_minutes: int | None = None,
 ) -> dict[str, Any] | None:
+    """Deprecated: LaunchAgent + codex-wake is the only scheduler."""
+    if os.environ.get("CURSOR_WORKFLOW_LEGACY_CODEX_SYNC", "").strip() != "1":
+        automation = ensure_automation(state)
+        minutes = interval_minutes or automation.get("wake_interval_minutes", 2)
+        log_workflow_event(
+            "codex_automation_sync_skipped",
+            reason="launchagent_only",
+            workflow_id=state["workflow_id"],
+        )
+        return {
+            "deprecated": True,
+            "scheduler": "launchagent",
+            "interval_minutes": minutes,
+            "active": active and not automation.get("paused"),
+        }
+
     thread_id = os.environ.get("CURSOR_WORKFLOW_CODEX_THREAD_ID", "").strip()
     automation = ensure_automation(state)
     workflow_id = state["workflow_id"]
@@ -1916,16 +2229,11 @@ def sync_codex_automation(
     minutes = interval_minutes or automation.get("wake_interval_minutes", 2)
     if minutes <= 0:
         minutes = 2
-
     if not thread_id:
         automation["codex_sync_error"] = (
             "CURSOR_WORKFLOW_CODEX_THREAD_ID is not configured"
         )
         save_state(state)
-        print(
-            "WORKFLOW_EVENT codex_automation_skipped reason=missing_thread_id",
-            file=sys.stderr,
-        )
         return None
 
     existing = read_codex_automation_meta(automation_id)
@@ -2157,15 +2465,21 @@ def sync_codex_automation_db(
 
 
 def codex_wake_prompt(workflow_id: str) -> str:
-    cli = WORKFLOW_HOME / "workflow"
+    runner = tracked_job_runner_path()
+    tick_cmd = (
+        f"CURSOR_WORKFLOW_HOME={WORKFLOW_HOME} "
+        f"CURSOR_WORKFLOW_PROJECT={ROOT} "
+        f"{runner} automation-tick {workflow_id}"
+    )
     return (
         "Workflow heartbeat wake. Run exactly one shell command first:\n"
-        f"{cli} --project {ROOT} automation-tick {workflow_id}\n\n"
+        f"{tick_cmd}\n\n"
         "Read the JSON output and obey stop_immediately:\n"
         "- NO_OP, SLEEP, DISPATCHED -> reply only 'sleep' or 'dispatched' and END.\n"
         "- CODEX_TASK -> perform exactly ONE task from payload instructions, then END.\n"
         "- After fix/revise-plan/implement/phase-plan command: DISPATCHED JSON -> "
-        "reply only 'dispatched' and END. Never wait for Cursor."
+        "reply only 'dispatched' and END. Never wait for Cursor.\n\n"
+        f"{DISPATCH_STOP_RULE}"
     )
 
 
@@ -2212,6 +2526,8 @@ def dispatch_codex_thread_wake(
         automation = ensure_automation(state)
         automation["last_codex_wake_at"] = now_iso()
         automation["last_codex_wake_log"] = str(log_path)
+        minutes = automation.get("wake_interval_minutes", 2)
+        schedule_automation_wake(automation, minutes)
         save_state(state)
         payload = {
             "action": "CODEX_WAKE_DISPATCHED",
@@ -2239,89 +2555,112 @@ def dispatch_codex_thread_wake(
     return {"action": "CODEX_WAKE_DONE", "log": str(log_path)}
 
 
+def launchagent_loaded(workflow_id: str) -> bool:
+    label = launchagent_label(workflow_id)
+    result = subprocess.run(
+        ["launchctl", "print", f"gui/{os.getuid()}/{label}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result.returncode == 0
+
+
+def launchagent_log_mtime(workflow_id: str) -> datetime | None:
+    log_path = STATE_ROOT / workflow_id / "codex-wake" / "launchagent.log"
+    if not log_path.is_file():
+        return None
+    return datetime.fromtimestamp(log_path.stat().st_mtime, tz=timezone.utc)
+
+
+def cursor_cli_status_ok() -> bool:
+    result = subprocess.run(
+        ["cursor", "agent", "status"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result.returncode == 0
+
+
 def build_automation_doctor_report(state: dict[str, Any]) -> dict[str, Any]:
     workflow_id = state["workflow_id"]
     automation = ensure_automation(state)
-    automation_id = codex_automation_id(workflow_id)
     thread_id = os.environ.get("CURSOR_WORKFLOW_CODEX_THREAD_ID", "").strip()
-    toml_path = codex_automation_project_path()
-    global_path = codex_automation_global_dir(automation_id)
-    db_row = read_codex_db_automation(automation_id)
-    toml_meta = read_codex_automation_meta(automation_id)
+    runner = tracked_job_runner_path()
 
     issues: list[str] = []
+    warnings: list[str] = []
     recommendations: list[str] = []
 
     if not thread_id:
         issues.append("CURSOR_WORKFLOW_CODEX_THREAD_ID is not set in .cursor-workflow.env")
     if not codex_cli_path():
         issues.append("Codex CLI not found at /Applications/Codex.app/Contents/Resources/codex")
-
-    pinned = codex_thread_pinned(thread_id) if thread_id else None
-    if pinned is False:
+    if not runner.is_file():
+        issues.append(f"Tracked job runner missing: {runner}")
+    if not launchagent_loaded(workflow_id):
         issues.append(
-            f"Codex thread {thread_id} is not pinned. "
-            "Heartbeat automations often do not run until the thread is pinned."
-        )
-        recommendations.append(
-            "Open the workflow thread in Codex Desktop and pin it (Pin chat)."
+            f"LaunchAgent not loaded. Run: workflow install-scheduler {workflow_id}"
         )
 
-    if thread_id and not codex_thread_has_heartbeat_permissions(thread_id):
-        issues.append(
-            f"Thread {thread_id} has no heartbeat permissions in Codex Desktop."
-        )
-        recommendations.append(
-            "In the pinned thread, ask Codex to create a thread heartbeat automation "
-            "every 3 minutes using HEARTBEAT_PROMPT.md."
-        )
-
-    if not toml_path.is_file():
-        issues.append(f"Project automation.toml missing: {toml_path}")
-    if not global_path.is_symlink() and not global_path.is_dir():
-        issues.append(
-            f"Global automation link missing: {global_path}. "
-            f"Run: workflow install-codex-automation {workflow_id}"
-        )
-
-    if db_row:
-        db_next = db_row.get("next_run_at")
-        if db_next and db_next < int(time.time() * 1000):
+    log_mtime = launchagent_log_mtime(workflow_id)
+    if log_mtime is None:
+        warnings.append("LaunchAgent log not found yet")
+    elif not automation.get("paused"):
+        age = now() - log_mtime
+        if age > timedelta(minutes=2):
             issues.append(
-                "Codex Desktop DB next_run_at is in the past; scheduler may be stuck "
-                "(known heartbeat bug on macOS)."
+                f"LaunchAgent log stale ({int(age.total_seconds())}s ago); "
+                "scheduler may not be running"
             )
-        if db_row.get("cwds") in ("[]", "", None):
-            issues.append("Codex Desktop DB cwds is empty; project path was not linked.")
-    else:
-        issues.append("Automation is missing from ~/.codex/sqlite/codex-dev.db")
+
+    if not cursor_cli_status_ok():
+        issues.append("cursor agent status failed — Cursor CLI unavailable")
+
+    if not telegram_config():
+        warnings.append("Telegram not configured (notifications disabled)")
+
+    phase_id = automation.get("active_phase_id")
+    if phase_id and phase_id in state.get("phases", {}):
+        phase = state["phases"][phase_id]
+        expected_stage = infer_automation_stage(state, phase_id)
+        if (
+            automation.get("stage") != expected_stage
+            and not phase.get("active_job")
+            and not automation.get("paused")
+        ):
+            warnings.append(
+                f"automation stage {automation.get('stage')} != "
+                f"expected {expected_stage} for phase status {phase['status']}"
+            )
 
     recommendations.append(
-        "Reliable fallback: workflow install-codex-wake-launchagent pickup-platform "
-        "(runs codex exec resume on schedule; works even when Desktop heartbeat is stuck)."
+        f"Primary scheduler: workflow install-scheduler {workflow_id}"
     )
     recommendations.append(
-        "Codex Desktop must stay open; enable Settings -> Prevent sleep while running."
+        "Codex Desktop must stay open for codex exec resume; "
+        "enable Settings -> Prevent sleep while running."
+    )
+    recommendations.append(
+        "Heartbeat toml/sqlite sync is deprecated; use LaunchAgent only."
     )
 
     return {
         "workflow_id": workflow_id,
-        "automation_id": automation_id,
         "thread_id": thread_id or None,
         "stage": automation.get("stage"),
         "paused": automation.get("paused", False),
+        "pause_reason": automation.get("pause_reason"),
         "next_wake_at": automation.get("next_wake_at"),
-        "toml_path": str(toml_path),
-        "global_path": str(global_path),
-        "toml_status": toml_meta.get("status"),
-        "toml_rrule": toml_meta.get("rrule"),
-        "db": db_row,
-        "thread_pinned": pinned,
-        "thread_has_heartbeat_permissions": (
-            codex_thread_has_heartbeat_permissions(thread_id) if thread_id else False
-        ),
-        "codex_cli": str(codex_cli_path()) if codex_cli_path() else None,
+        "launchagent_label": launchagent_label(workflow_id),
+        "launchagent_loaded": launchagent_loaded(workflow_id),
+        "launchagent_log_mtime": log_mtime.isoformat() if log_mtime else None,
+        "job_runner": str(runner),
+        "cursor_cli_ok": cursor_cli_status_ok(),
+        "consecutive_job_failures": automation.get("consecutive_job_failures", 0),
         "issues": issues,
+        "warnings": warnings,
         "recommendations": recommendations,
         "healthy": not issues,
     }
@@ -2333,12 +2672,13 @@ def command_automation_doctor(args: argparse.Namespace) -> None:
 
 
 def command_codex_wake(args: argparse.Namespace) -> None:
+    validate_workflow_env("CURSOR_WORKFLOW_CODEX_THREAD_ID")
     state = load_state(args.workflow_id)
     automation = ensure_automation(state)
     if not automation.get("enabled", True):
         print(json.dumps({"action": "SKIP", "reason": "automation_disabled"}))
         return
-    if automation.get("paused"):
+    if automation.get("paused") and not args.force:
         print(
             json.dumps(
                 {
@@ -2361,10 +2701,17 @@ def command_codex_wake(args: argparse.Namespace) -> None:
             )
         )
         return
-    payload = dispatch_codex_thread_wake(
-        state, args.workflow_id, background=not args.foreground
-    )
-    print(json.dumps(payload, ensure_ascii=False))
+    lock_handle, acquired = acquire_codex_wake_lock(args.workflow_id)
+    if not acquired:
+        print(json.dumps({"action": "SKIP", "reason": "wake_in_progress"}))
+        return
+    try:
+        payload = dispatch_codex_thread_wake(
+            state, args.workflow_id, background=not args.foreground
+        )
+        print(json.dumps(payload, ensure_ascii=False))
+    finally:
+        release_codex_wake_lock(lock_handle)
 
 
 def launchagent_label(workflow_id: str) -> str:
@@ -2377,8 +2724,9 @@ def launchagent_plist_path(workflow_id: str) -> Path:
 
 
 def build_launchagent_plist(workflow_id: str) -> str:
-    workflow_bin = WORKFLOW_HOME / "workflow"
+    runner = tracked_job_runner_path()
     label = launchagent_label(workflow_id)
+    log_path = STATE_ROOT / workflow_id / "codex-wake" / "launchagent.log"
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -2387,26 +2735,32 @@ def build_launchagent_plist(workflow_id: str) -> str:
   <string>{label}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>{workflow_bin}</string>
-    <string>--project</string>
-    <string>{ROOT}</string>
+    <string>{runner}</string>
     <string>codex-wake</string>
     <string>{workflow_id}</string>
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>CURSOR_WORKFLOW_HOME</key>
+    <string>{WORKFLOW_HOME}</string>
+    <key>CURSOR_WORKFLOW_PROJECT</key>
+    <string>{ROOT}</string>
+  </dict>
   <key>StartInterval</key>
   <integer>60</integer>
   <key>RunAtLoad</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>{STATE_ROOT / workflow_id / "codex-wake" / "launchagent.log"}</string>
+  <string>{log_path}</string>
   <key>StandardErrorPath</key>
-  <string>{STATE_ROOT / workflow_id / "codex-wake" / "launchagent.log"}</string>
+  <string>{log_path}</string>
 </dict>
 </plist>
 """
 
 
 def command_install_codex_wake_launchagent(args: argparse.Namespace) -> None:
+    validate_workflow_env("CURSOR_WORKFLOW_CODEX_THREAD_ID")
     load_state(args.workflow_id)
     path = launchagent_plist_path(args.workflow_id)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -2418,7 +2772,176 @@ def command_install_codex_wake_launchagent(args: argparse.Namespace) -> None:
     subprocess.run(["launchctl", "bootout", f"gui/{uid}", str(path)], check=False)
     subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(path)], check=True)
     subprocess.run(["launchctl", "enable", f"gui/{uid}/{label}"], check=False)
-    print(f"WORKFLOW_EVENT codex_wake_launchagent_installed path={path}")
+    log_workflow_event("codex_wake_launchagent_installed", path=str(path))
+
+
+def command_install_scheduler(args: argparse.Namespace) -> None:
+    command_install_codex_wake_launchagent(args)
+    state = load_state(args.workflow_id)
+    report = build_automation_doctor_report(state)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    if not report["healthy"]:
+        die("scheduler installed but automation-doctor reports issues")
+
+
+def command_migrate_automation(args: argparse.Namespace) -> None:
+    reconcile_dead_jobs()
+    state = load_state(args.workflow_id)
+    automation = ensure_automation(state)
+    actions: list[str] = []
+
+    phase_id = automation.get("active_phase_id") or resolve_active_phase_id(state)
+    if phase_id:
+        expected = infer_automation_stage(state, phase_id)
+        if automation.get("stage") != expected and not automation.get("paused"):
+            actions.append(
+                f"stage {automation.get('stage')} -> {expected}"
+            )
+            automation["stage"] = expected
+            automation["active_phase_id"] = phase_id
+
+    for pid, phase in state.get("phases", {}).items():
+        job_path = artifact_dir(state["workflow_id"], pid) / "active-job.json"
+        if job_path.is_file() and phase.get("status") not in CURSOR_RUNNING_STATUSES:
+            job_path.unlink()
+            phase.pop("active_job", None)
+            actions.append(f"cleared stale active-job for {pid}")
+
+    automation_id = codex_automation_id(state["workflow_id"])
+    global_dir = codex_automation_global_dir(automation_id)
+    if global_dir.is_symlink():
+        global_dir.unlink()
+        actions.append(f"removed deprecated symlink {global_dir}")
+
+    if automation.get("paused") and automation.get("pause_reason", "").startswith(
+        "circuit_breaker"
+    ):
+        actions.append("paused by circuit breaker — run automation-resume after fix")
+
+    save_state(state)
+    command_install_codex_wake_launchagent(
+        argparse.Namespace(workflow_id=args.workflow_id)
+    )
+    print(
+        json.dumps(
+            {"workflow_id": args.workflow_id, "actions": actions},
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+
+
+def command_reconcile(args: argparse.Namespace) -> None:
+    reconcile_dead_jobs()
+    state = load_state(args.workflow_id)
+    automation = ensure_automation(state)
+    actions: list[str] = []
+    phase_id = automation.get("active_phase_id")
+    if phase_id and phase_id in state.get("phases", {}):
+        phase = state["phases"][phase_id]
+        expected = infer_automation_stage(state, phase_id)
+        if automation.get("stage") != expected and not phase.get("active_job"):
+            actions.append(f"stage -> {expected}")
+            automation["stage"] = expected
+            save_state(state)
+    report = build_automation_doctor_report(state)
+    print(
+        json.dumps(
+            {"actions": actions, "doctor": report},
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+
+
+def command_health(args: argparse.Namespace) -> None:
+    state = load_state(args.workflow_id)
+    report = build_automation_doctor_report(state)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    if not report["healthy"]:
+        raise SystemExit(1)
+
+
+def command_preflight(args: argparse.Namespace) -> None:
+    validate_workflow_env("CURSOR_WORKFLOW_CODEX_THREAD_ID")
+    state = load_state(args.workflow_id)
+    phase = get_phase(state, args.phase_id)
+    ensure_dispatch_allowed(state, force=args.force)
+    if not phase.get("chat_id"):
+        die(f"phase {args.phase_id} has no chat_id")
+    if args.action in {"implement", "fix"} and not cursor_cli_status_ok():
+        die("cursor agent status failed")
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "workflow_id": args.workflow_id,
+                "phase_id": args.phase_id,
+                "action": args.action,
+                "phase_status": phase["status"],
+            },
+            ensure_ascii=False,
+        )
+    )
+
+
+def command_smoke_test(args: argparse.Namespace) -> None:
+    validate_workflow_env("CURSOR_WORKFLOW_CODEX_THREAD_ID")
+    state = load_state(args.workflow_id)
+    steps: list[dict[str, Any]] = []
+
+    runner = tracked_job_runner_path()
+    steps.append({"check": "job_runner", "ok": runner.is_file()})
+
+    loaded = launchagent_loaded(args.workflow_id)
+    steps.append({"check": "launchagent", "ok": loaded})
+    if not loaded:
+        command_install_scheduler(argparse.Namespace(workflow_id=args.workflow_id))
+        loaded = launchagent_loaded(args.workflow_id)
+        steps.append({"check": "launchagent_after_install", "ok": loaded})
+
+    report = build_automation_doctor_report(state)
+    steps.append({"check": "doctor", "ok": report["healthy"], "report": report})
+
+    tick_env = os.environ.copy()
+    tick_env.setdefault("CURSOR_WORKFLOW_HOME", str(WORKFLOW_HOME))
+    tick_env.setdefault("CURSOR_WORKFLOW_PROJECT", str(ROOT))
+    tick = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "automation-tick",
+            args.workflow_id,
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        env=tick_env,
+        check=False,
+    )
+    tick_output = tick.stdout.strip()
+    tick_json_line = next(
+        (line for line in reversed(tick_output.splitlines()) if line.startswith("{")),
+        "",
+    )
+    tick_ok = tick.returncode == 0 and bool(tick_json_line)
+    if tick_ok:
+        try:
+            json.loads(tick_json_line)
+        except json.JSONDecodeError:
+            tick_ok = False
+    steps.append(
+        {
+            "check": "automation_tick",
+            "ok": tick_ok,
+            "stderr": tick.stderr.strip() or None,
+        }
+    )
+
+    all_ok = all(step["ok"] for step in steps)
+    print(json.dumps({"ok": all_ok, "steps": steps}, ensure_ascii=False, indent=2))
+    if not all_ok:
+        raise SystemExit(1)
 
 
 def command_uninstall_codex_wake_launchagent(args: argparse.Namespace) -> None:
@@ -2431,6 +2954,11 @@ def command_uninstall_codex_wake_launchagent(args: argparse.Namespace) -> None:
 
 
 def command_install_codex_automation(args: argparse.Namespace) -> None:
+    print(
+        "WORKFLOW_EVENT codex_automation_deprecated "
+        "use install-scheduler instead (LaunchAgent-only)",
+        file=sys.stderr,
+    )
     state = load_state(args.workflow_id)
     automation_id = codex_automation_id(state["workflow_id"])
     project_dir = codex_automation_project_dir()
@@ -2721,15 +3249,15 @@ def build_codex_task(
 
 
 def dispatch_start_implement(state: dict[str, Any], phase_id: str) -> dict[str, Any]:
+    validate_workflow_env()
     phase = get_phase(state, phase_id)
     if phase["status"] != PLAN_APPROVED:
         die(f"implement requires {PLAN_APPROVED}, got {phase['status']}")
     if not (workspace(state) / phase["plan_file"]).is_file():
         die(f"phase plan is missing: {phase['plan_file']}")
-    sync_result = automation_after_job_started(state, phase_id, "implement")
-    start_background_job(state, phase_id, "implement")
+    dispatch_cursor_job(state, phase_id, "implement")
     automation = ensure_automation(state)
-    payload = {
+    return {
         "action": "DISPATCHED",
         "command": "implement",
         "workflow_id": state["workflow_id"],
@@ -2739,9 +3267,6 @@ def dispatch_start_implement(state: dict[str, Any], phase_id: str) -> dict[str, 
         "background": True,
         "stop_immediately": True,
     }
-    if sync_result:
-        payload["codex_automation"] = sync_result
-    return payload
 
 
 def handle_automation_tick(state: dict[str, Any]) -> dict[str, Any]:
@@ -2785,6 +3310,14 @@ def handle_automation_tick(state: dict[str, Any]) -> dict[str, Any]:
         save_state(state)
 
     phase = get_phase(state, phase_id)
+    if phase["status"] == USER_TEST:
+        return {
+            "action": "NO_OP",
+            "reason": "awaiting_user_test",
+            "phase_id": phase_id,
+            "phase_status": phase["status"],
+            "stop_immediately": True,
+        }
     if cursor_job_active(phase):
         minutes = automation.get("wake_interval_minutes", 2)
         schedule_automation_wake(automation, minutes)
@@ -3064,6 +3597,7 @@ def command_events_purge_stale(args: argparse.Namespace) -> None:
 
 
 def command_automation_tick(args: argparse.Namespace) -> None:
+    validate_workflow_env("CURSOR_WORKFLOW_CODEX_THREAD_ID")
     reconcile_dead_jobs()
     command_telegram_poll(argparse.Namespace())
     state = load_state(args.workflow_id)
@@ -3099,7 +3633,6 @@ def command_automation_pause(args: argparse.Namespace) -> None:
     automation = ensure_automation(state)
     automation["paused"] = True
     automation["pause_reason"] = (args.reason or "manual_pause").strip()
-    automation["stage"] = "phase_done"
     save_state(state)
     sync_codex_automation(state, active=False)
     reason = automation["pause_reason"]
@@ -3221,12 +3754,14 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("phase_id")
     plan.add_argument("title")
     plan.add_argument("instructions", nargs=argparse.REMAINDER)
+    plan.add_argument("--force", action="store_true")
     plan.set_defaults(func=command_phase_plan)
 
     revise = sub.add_parser("revise-plan")
     revise.add_argument("workflow_id")
     revise.add_argument("phase_id")
     revise.add_argument("feedback", nargs=argparse.REMAINDER)
+    revise.add_argument("--force", action="store_true")
     revise.set_defaults(func=command_revise_plan)
 
     approve = sub.add_parser("approve-plan")
@@ -3237,12 +3772,14 @@ def build_parser() -> argparse.ArgumentParser:
     implement = sub.add_parser("implement")
     implement.add_argument("workflow_id")
     implement.add_argument("phase_id")
+    implement.add_argument("--force", action="store_true")
     implement.set_defaults(func=command_implement)
 
     fix = sub.add_parser("fix")
     fix.add_argument("workflow_id")
     fix.add_argument("phase_id")
     fix.add_argument("feedback", nargs=argparse.REMAINDER)
+    fix.add_argument("--force", action="store_true")
     fix.set_defaults(func=command_fix)
 
     commit = sub.add_parser("commit-phase")
@@ -3258,6 +3795,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     status = sub.add_parser("status")
     status.add_argument("workflow_id")
+    status.add_argument("--json", action="store_true")
     status.set_defaults(func=command_status)
 
     show_plan = sub.add_parser("show-plan")
@@ -3365,6 +3903,35 @@ def build_parser() -> argparse.ArgumentParser:
     install_wake.add_argument("workflow_id")
     install_wake.set_defaults(func=command_install_codex_wake_launchagent)
 
+    install_scheduler = sub.add_parser("install-scheduler")
+    install_scheduler.add_argument("workflow_id")
+    install_scheduler.set_defaults(func=command_install_scheduler)
+
+    migrate_auto = sub.add_parser("migrate-automation")
+    migrate_auto.add_argument("workflow_id")
+    migrate_auto.set_defaults(func=command_migrate_automation)
+
+    reconcile_cmd = sub.add_parser("reconcile")
+    reconcile_cmd.add_argument("workflow_id")
+    reconcile_cmd.set_defaults(func=command_reconcile)
+
+    health = sub.add_parser("health")
+    health.add_argument("workflow_id")
+    health.set_defaults(func=command_health)
+
+    preflight = sub.add_parser("preflight")
+    preflight.add_argument("workflow_id")
+    preflight.add_argument("phase_id")
+    preflight.add_argument(
+        "action", choices=("plan", "revise-plan", "implement", "fix")
+    )
+    preflight.add_argument("--force", action="store_true")
+    preflight.set_defaults(func=command_preflight)
+
+    smoke = sub.add_parser("smoke-test")
+    smoke.add_argument("workflow_id")
+    smoke.set_defaults(func=command_smoke_test)
+
     uninstall_wake = sub.add_parser("uninstall-codex-wake-launchagent")
     uninstall_wake.add_argument("workflow_id")
     uninstall_wake.set_defaults(func=command_uninstall_codex_wake_launchagent)
@@ -3389,6 +3956,7 @@ def build_parser() -> argparse.ArgumentParser:
         "action", choices=("plan", "revise-plan", "implement", "fix", "answer")
     )
     internal.add_argument("--feedback")
+    internal.add_argument("--feedback-file")
     internal.set_defaults(func=command_run_job)
     return parser
 

@@ -280,6 +280,12 @@ check-alembic: ## [docker] Текущая alembic revision в running backend
 
 # --- Danger zone ---
 
+.PHONY: workflow-doctor
+workflow-doctor: ## [local] Проверить Codex/Cursor workflow (LaunchAgent, env, CLI)
+	@CURSOR_WORKFLOW_HOME="$(ROOT)/.codex-workflow" \
+	 CURSOR_WORKFLOW_PROJECT="$(ROOT)" \
+	 "$(ROOT)/.codex-workflow/workflow" automation-doctor pickup-platform
+
 .PHONY: clean
 clean: ## ОПАСНО: down + удалить именованные тома (БД и MinIO обнулятся)
 	@echo "$(DIM)Удаляю контейнеры и тома проекта…$(RST)"

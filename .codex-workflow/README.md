@@ -5,11 +5,12 @@ This ignored folder contains all workflow infrastructure for this project.
 ## Contents
 
 ```text
-workflow                    launcher
+workflow                    launcher (dev/terminal)
+scripts/workflow-job-runner.sh   tracked launcher (LaunchAgent + user session jobs)
 bin/                        Cursor wrapper and orchestrator
 docs/CURSOR_WORKFLOW_POLICY.md
-HEARTBEAT_PROMPT.md         Codex thread automation prompt
-.cursor-workflow.env        Telegram secrets
+HEARTBEAT_PROMPT.md         optional manual Codex heartbeat
+.cursor-workflow.env        secrets + CURSOR_WORKFLOW_CODEX_THREAD_ID
 state/                      workflow state, logs and Cursor responses
 ```
 
@@ -31,19 +32,28 @@ Run from the project root:
 .codex-workflow/workflow status pickup-platform
 ```
 
-The master plan must be tracked and committed before `init`.
-The entire Git worktree must also be clean. Workflow execution stays in the
-current branch and current checkout; it does not create branches or worktrees.
+Copy `.cursor-workflow.env.example` to `.cursor-workflow.env` and set
+`CURSOR_WORKFLOW_CODEX_THREAD_ID` (never remove once configured).
+
+## Scheduler (LaunchAgent only)
+
+Primary scheduler — no Codex Desktop heartbeat symlink required:
+
+```bash
+.codex-workflow/workflow install-scheduler pickup-platform
+.codex-workflow/workflow automation-doctor pickup-platform
+.codex-workflow/workflow automation-resume pickup-platform
+```
+
+LaunchAgent runs `scripts/workflow-job-runner.sh` every 60s (tracked path,
+outside gitignored `.codex-workflow/` for macOS TCC).
 
 ## Token-efficient automation
-
-Codex runs as a **thread automation** (2-minute interval). See
-[`HEARTBEAT_PROMPT.md`](HEARTBEAT_PROMPT.md).
 
 Each wake runs one orchestrator tick:
 
 ```bash
-.codex-workflow/workflow automation-tick pickup-platform
+scripts/workflow-job-runner.sh automation-tick pickup-platform
 ```
 
 The tick returns JSON:
@@ -55,17 +65,19 @@ The tick returns JSON:
 | `DISPATCHED` | Python started Cursor — Codex stops immediately |
 | `CODEX_TASK` | Codex performs one review/dispatch task, then stops |
 
+After dispatching `fix`, `implement`, `phase-plan`, or `revise-plan`, Codex
+must reply only `dispatched` and END. Do **not** run `notify-summary` in the
+same wake — Python sends Telegram automatically.
+
 ### Automation commands
 
 ```bash
 .codex-workflow/workflow automation-tick pickup-platform
-.codex-workflow/workflow automation-advance pickup-platform \
-  --stage wait_cursor_plan --wake-minutes 2
 .codex-workflow/workflow automation-pause pickup-platform --reason "manual"
 .codex-workflow/workflow automation-resume pickup-platform
-
-.codex-workflow/workflow notify-summary pickup-platform phase-01 \
-  "Стадия: review. Cursor планирует фазу 01."
+.codex-workflow/workflow reconcile pickup-platform
+.codex-workflow/workflow migrate-automation pickup-platform
+.codex-workflow/workflow smoke-test pickup-platform
 
 .codex-workflow/workflow phase-ready pickup-platform phase-01 \
   --score 9.6 --summary "Реализация готова к вашему review и commit."
@@ -79,35 +91,44 @@ bootstrap -> wait_cursor_plan -> review_plan -> cooldown_after_approve
 -> wait_cursor_fix (loop until score >= 9.5) -> phase_done (automation paused)
 ```
 
-- Plan review loop: wake every **2 minutes**
-- Implementation/fix loop: wake every **5 minutes**
-- `phase-ready` marks the phase complete **without auto-commit**
-- User commits and runs `accept-test` manually
+### Cursor jobs in user session
 
-### Legacy migration
+`fix` / `implement` from Codex wake dispatch Cursor via `launchctl submit`
+into the GUI session (Keychain access). Feedback is written to a file, not
+passed on argv (avoids ARG_MAX).
 
-If a workflow was created with isolated worktrees:
+Set `CURSOR_WORKFLOW_JOB_LAUNCHER=local` to use plain `Popen` (dev/CI).
+
+### Failure recovery
+
+- Job failure rolls automation stage back to `review_*` automatically.
+- After 3 consecutive failures → auto-pause + Telegram alert.
+- Dispatch while paused is rejected (use `--force` from terminal for manual override).
+
+## Release checklist (manual E2E, ~15 min)
+
+1. `workflow install-scheduler pickup-platform`
+2. `workflow automation-doctor pickup-platform` → `healthy: true`
+3. `workflow codex-wake pickup-platform --force` → tick JSON
+4. Codex wake dispatches `fix` → `DISPATCHED` → Cursor log OK (no Keychain -50)
+5. Job complete → Telegram → next wake → review
+6. `tail -f .codex-workflow/state/*/pickup-platform/codex-wake/launchagent.log`
+
+## Daily ops
 
 ```bash
-.codex-workflow/workflow migrate-to-current-branch pickup-platform
-.codex-workflow/workflow events-purge-stale pickup-platform
+make workflow-doctor
 ```
 
-## Telegram
+Troubleshooting logs:
 
-Configure `.codex-workflow/.cursor-workflow.env`:
-
-```env
-CURSOR_WORKFLOW_TELEGRAM_BOT_TOKEN=
-CURSOR_WORKFLOW_TELEGRAM_CHAT_ID=
-CURSOR_WORKFLOW_TELEGRAM_USER_ID=
+```bash
+tail -f .codex-workflow/state/*/pickup-platform/codex-wake/launchagent.log
+tail -f .codex-workflow/state/*/pickup-platform/phases/phase-*/fix-*.log
 ```
 
-Use a dedicated bot without a webhook. User-facing updates use
-`notify-summary` (Russian summary from Codex). Technical `*_started` events
-stay minimal.
+## Deprecated
 
-## Roles
-
-Cursor never approves or commits its own work. Codex never accepts user testing.
-Codex does one task per automation wake, then stops generation.
+- `install-codex-automation` symlink + Codex Desktop heartbeat (optional manual only)
+- `sync_codex_automation` toml/sqlite (set `CURSOR_WORKFLOW_LEGACY_CODEX_SYNC=1` to re-enable)
+- Running `fix` directly inside Codex sandbox without user-session dispatch
