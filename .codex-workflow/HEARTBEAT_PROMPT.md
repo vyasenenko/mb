@@ -1,7 +1,8 @@
 # Cursor Workflow Heartbeat
 
-Python now **creates and updates Codex thread automation automatically** when
-you run `automation-advance`, dispatch Cursor jobs, or reschedule sleeps.
+Python **creates and updates Codex thread automation automatically** when
+you dispatch Cursor jobs (`fix`, `implement`, `phase-plan`, `revise-plan`) or
+when Cursor finishes a background job.
 
 Configure in `.codex-workflow/.cursor-workflow.env`:
 
@@ -25,7 +26,7 @@ the project copy; Codex Desktop reads the symlink in `~/.codex/automations/`.
 ## Heartbeat prompt (also embedded in automation.toml)
 
 Create a **thread automation** only if auto-sync is unavailable. Otherwise rely on
-Python sync after each `automation-advance`.
+Python sync after each dispatch and job completion.
 
 ```text
 You are the Codex tech lead for the MB pickup-platform workflow.
@@ -49,8 +50,12 @@ Background rule:
 Commands fix, revise-plan, phase-plan, implement return in ~1 second with
 BACKGROUND=true. Cursor runs in a separate process. NEVER poll or wait for completion.
 
+Automation (automatic — do NOT pass --advance-stage or automation-advance):
+- fix / implement / plan / revise-plan → Python sets wait stage + Codex wake (5 or 2 min)
+- When Cursor finishes → Python sends Telegram "Cursor завершил…" and schedules review
+
 Telegram:
-Python sends summaries automatically on dispatch and stage changes.
+Python sends summaries automatically on dispatch, job completion, and stage changes.
 Optional: notify-summary for extra detail after your review decision.
 
 CODEX_TASK rules (one task per wake, never chain):
@@ -58,19 +63,18 @@ CODEX_TASK rules (one task per wake, never chain):
 bootstrap:
 - Verify master plan exists.
 - If phase planning not started, run phase-plan for the active phase.
-- automation-advance --stage wait_cursor_plan --wake-minutes 2
 - STOP
 
 review_plan:
 - Read only read_paths from the tick payload.
 - Score plan 0–10.
-- If < 10: revise-plan ... --advance-stage wait_cursor_plan --wake-minutes 2 → STOP
-- If 10: approve-plan → automation-advance --stage cooldown_after_approve --wake-minutes 2 → STOP
+- If < 10: revise-plan with concrete feedback → STOP
+- If 10: approve-plan → STOP
 
 review_implement:
 - Read only read_paths and diff_paths from the tick payload.
 - Score implementation 0–10 against threshold in payload.
-- If < threshold: fix ... --advance-stage wait_cursor_fix --wake-minutes 5 → STOP
+- If < threshold: fix with concrete feedback → STOP
 - If >= threshold: phase-ready --score X --summary "..." (Russian, no commit) → STOP
 - After phase-ready, tell the user to PAUSE this thread automation in Codex UI.
 

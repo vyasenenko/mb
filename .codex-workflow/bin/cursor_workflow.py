@@ -77,6 +77,22 @@ CURSOR_ACTION_LABELS = {
     "answer": "ответ на вопрос",
 }
 
+# wait stage + poll interval while Cursor runs in background
+DISPATCH_AUTOMATION: dict[str, tuple[str, int]] = {
+    "plan": ("wait_cursor_plan", 2),
+    "revise-plan": ("wait_cursor_plan", 2),
+    "implement": ("wait_cursor_implement", 5),
+    "fix": ("wait_cursor_fix", 5),
+}
+
+# Codex review stage + wake delay after Cursor finishes
+COMPLETION_AUTOMATION: dict[str, tuple[str, int]] = {
+    "plan": ("review_plan", 2),
+    "revise-plan": ("review_plan", 2),
+    "implement": ("review_implement", 3),
+    "fix": ("review_implement", 3),
+}
+
 TICK_REASON_LABELS = {
     "cursor_job_active": "Cursor выполняет задачу в фоне",
     "cursor_planning": "Cursor планирует фазу",
@@ -959,6 +975,9 @@ def execute_job(
             "changed": baseline != phase["result_fingerprint"],
         },
     )
+    automation_after_job_completed(
+        state, phase_id, logical_action, revision, event_type
+    )
 
 
 def command_run_job(args: argparse.Namespace) -> None:
@@ -989,6 +1008,7 @@ def command_run_job(args: argparse.Namespace) -> None:
         phase["last_failure_at"] = now_iso()
         save_state(state)
         finish_job_file(state["workflow_id"], args.phase_id)
+        notify_job_failed(state, args.phase_id, args.action, str(exc))
         emit_event(
             state,
             f"{args.action}_failed",
@@ -1128,13 +1148,14 @@ def command_phase_plan(args: argparse.Namespace) -> None:
     else:
         phase["title"] = args.title
         phase["instructions"] = instructions
+    automation_after_job_started(state, phase_id, "plan")
     start_background_job(state, phase_id, "plan")
     print("BACKGROUND=true stop_immediately=true")
 
 
 def advance_automation_after_dispatch(
     state: dict[str, Any], *, stage: str, wake_minutes: int
-) -> None:
+) -> dict[str, Any] | None:
     if stage not in AUTOMATION_STAGES:
         die(f"unknown automation stage: {stage}")
     automation = ensure_automation(state)
@@ -1150,6 +1171,75 @@ def advance_automation_after_dispatch(
             f"WORKFLOW_EVENT codex_automation_scheduled "
             f"status={sync_result['status']} rrule={sync_result['rrule']}"
         )
+    return sync_result
+
+
+def automation_after_job_started(
+    state: dict[str, Any],
+    phase_id: str,
+    action: str,
+    *,
+    stage: str | None = None,
+    wake_minutes: int | None = None,
+) -> dict[str, Any] | None:
+    default = DISPATCH_AUTOMATION.get(action)
+    if not default and not stage:
+        return None
+    wait_stage = stage or default[0]
+    minutes = wake_minutes if wake_minutes is not None else default[1]
+    automation = ensure_automation(state)
+    automation["active_phase_id"] = phase_id
+    save_state(state)
+    return advance_automation_after_dispatch(
+        state, stage=wait_stage, wake_minutes=minutes
+    )
+
+
+def automation_after_job_completed(
+    state: dict[str, Any],
+    phase_id: str,
+    action: str,
+    revision: int,
+    event_type: str,
+) -> None:
+    mapping = COMPLETION_AUTOMATION.get(action)
+    if not mapping:
+        return
+    review_stage, minutes = mapping
+    phase = get_phase(state, phase_id)
+    label = CURSOR_ACTION_LABELS.get(action, action)
+    review_label = (
+        "review плана"
+        if event_type == "phase_plan_ready"
+        else "review реализации"
+    )
+    body = (
+        f"Cursor завершил: {label} (r{revision:02d}).\n"
+        f"Статус фазы: {phase['status']}\n"
+        f"Следующий шаг: Codex выполнит {review_label} через ~{minutes} мин."
+    )
+    notify_telegram(format_summary_message(state, phase_id, body))
+    automation = ensure_automation(state)
+    automation["active_phase_id"] = phase_id
+    automation["last_summary"] = body
+    automation["last_notified_key"] = (
+        f"job_complete|{action}|{phase_id}|{revision}"
+    )
+    advance_automation_after_dispatch(
+        state, stage=review_stage, wake_minutes=minutes
+    )
+
+
+def notify_job_failed(
+    state: dict[str, Any], phase_id: str, action: str, error: str
+) -> None:
+    label = CURSOR_ACTION_LABELS.get(action, action)
+    body = (
+        f"Cursor не завершил: {label}.\n"
+        f"Ошибка: {error}\n"
+        f"Codex нужно проверить log и решить, повторить ли dispatch."
+    )
+    notify_telegram(format_summary_message(state, phase_id, body))
 
 
 def command_revise_plan(args: argparse.Namespace) -> None:
@@ -1157,18 +1247,13 @@ def command_revise_plan(args: argparse.Namespace) -> None:
     phase = get_phase(state, args.phase_id)
     if phase["status"] != PLAN_REVIEW:
         die(f"revise-plan requires {PLAN_REVIEW}, got {phase['status']}")
+    automation_after_job_started(state, args.phase_id, "revise-plan")
     start_background_job(
         state,
         args.phase_id,
         "revise-plan",
         feedback=joined(args.feedback, "plan feedback"),
     )
-    if args.advance_stage:
-        advance_automation_after_dispatch(
-            state,
-            stage=args.advance_stage,
-            wake_minutes=args.wake_minutes or 2,
-        )
     print("BACKGROUND=true stop_immediately=true")
 
 
@@ -1192,6 +1277,9 @@ def command_approve_plan(args: argparse.Namespace) -> None:
             f"Следующий шаг: implement через ~2 мин (automation).",
         )
     )
+    advance_automation_after_dispatch(
+        state, stage="cooldown_after_approve", wake_minutes=2
+    )
     print(
         f"WORKFLOW_EVENT phase_plan_approved workflow={state['workflow_id']} "
         f"phase={args.phase_id}"
@@ -1205,6 +1293,7 @@ def command_implement(args: argparse.Namespace) -> None:
         die(f"implement requires {PLAN_APPROVED}, got {phase['status']}")
     if not (workspace(state) / phase["plan_file"]).is_file():
         die(f"phase plan is missing: {phase['plan_file']}")
+    automation_after_job_started(state, args.phase_id, "implement")
     start_background_job(state, args.phase_id, "implement")
     print("BACKGROUND=true stop_immediately=true")
 
@@ -1217,18 +1306,13 @@ def command_fix(args: argparse.Namespace) -> None:
             f"fix requires {IMPLEMENTATION_REVIEW} or {USER_TEST}, "
             f"got {phase['status']}"
         )
+    automation_after_job_started(state, args.phase_id, "fix")
     start_background_job(
         state,
         args.phase_id,
         "fix",
         feedback=joined(args.feedback, "implementation feedback"),
     )
-    if args.advance_stage:
-        advance_automation_after_dispatch(
-            state,
-            stage=args.advance_stage,
-            wake_minutes=args.wake_minutes or 5,
-        )
     print("BACKGROUND=true stop_immediately=true")
 
 
@@ -1379,6 +1463,9 @@ def handle_user_answer(
     save_state(state)
 
     if pending["target"] == "cursor":
+        resume_action = pending.get("resume_action")
+        if resume_action in DISPATCH_AUTOMATION:
+            automation_after_job_started(state, phase_id, resume_action)
         start_background_job(
             state,
             phase_id,
@@ -1713,7 +1800,7 @@ def codex_automation_prompt(workflow_id: str) -> str:
         "- CODEX_TASK -> perform exactly ONE task from payload instructions, then END.\n\n"
         "Never wait for Cursor. Never poll. Never read files unless CODEX_TASK lists them.\n"
         "Commands fix, revise-plan, phase-plan, implement return in ~1s (BACKGROUND=true).\n"
-        "After dispatch use --advance-stage and --wake-minutes flags when shown in instructions."
+        "Automation scheduling is automatic on dispatch and when Cursor finishes."
     )
 
 
@@ -2182,11 +2269,9 @@ def dispatch_start_implement(state: dict[str, Any], phase_id: str) -> dict[str, 
         die(f"implement requires {PLAN_APPROVED}, got {phase['status']}")
     if not (workspace(state) / phase["plan_file"]).is_file():
         die(f"phase plan is missing: {phase['plan_file']}")
+    sync_result = automation_after_job_started(state, phase_id, "implement")
     start_background_job(state, phase_id, "implement")
     automation = ensure_automation(state)
-    sync_result = schedule_automation_wake_and_sync(
-        state, automation, 5, stage="wait_cursor_implement"
-    )
     payload = {
         "action": "DISPATCHED",
         "command": "implement",
@@ -2235,8 +2320,7 @@ def handle_automation_tick(state: dict[str, Any]) -> dict[str, Any]:
                 instructions=(
                     "Verify the master plan exists in the checkout. Start the first "
                     "phase with phase-plan if needed. Call notify-summary with a short "
-                    "Russian summary, then automation-advance to wait_cursor_plan "
-                    "with wake-minutes 2. STOP immediately after dispatch."
+                    "Russian summary, then STOP immediately after dispatch."
                 ),
             )
         phase_id = sorted(state["phases"])[0]
@@ -2281,10 +2365,7 @@ def handle_automation_tick(state: dict[str, Any]) -> dict[str, Any]:
                 "review_plan",
                 instructions=(
                     "Read only read_paths. Score the plan 0-10. If < 10, run revise-plan "
-                    "with concrete feedback and --advance-stage wait_cursor_plan "
-                    "--wake-minutes 2, then STOP. If 10, run approve-plan, then "
-                    "automation-advance --stage cooldown_after_approve --wake-minutes 2, "
-                    "then STOP."
+                    "with concrete feedback, then STOP. If 10, run approve-plan, then STOP."
                 ),
             )
         if phase["status"] == PLAN_APPROVED:
@@ -2314,8 +2395,7 @@ def handle_automation_tick(state: dict[str, Any]) -> dict[str, Any]:
             instructions=(
                 "Verify the master plan exists. If phase planning has not started, "
                 "run phase-plan. Call notify-summary with a short Russian summary, "
-                "then automation-advance --stage wait_cursor_plan --wake-minutes 2. "
-                "STOP immediately after dispatch."
+                "then STOP immediately after dispatch."
             ),
         )
 
@@ -2342,10 +2422,8 @@ def handle_automation_tick(state: dict[str, Any]) -> dict[str, Any]:
                 "review_plan",
                 instructions=(
                     "Read only read_paths. Score the plan 0-10. If < 10, run revise-plan "
-                    "with concrete feedback, notify-summary (Russian), automation-advance "
-                    "to wait_cursor_plan with wake-minutes 2, then STOP. If 10, run "
-                    "approve-plan, notify-summary, automation-advance to "
-                    "cooldown_after_approve with wake-minutes 2, then STOP."
+                    "with concrete feedback and notify-summary (Russian), then STOP. "
+                    "If 10, run approve-plan, notify-summary, then STOP."
                 ),
             )
         schedule_automation_wake(automation, 2)
@@ -2390,10 +2468,10 @@ def handle_automation_tick(state: dict[str, Any]) -> dict[str, Any]:
                 "review_implement",
                 instructions=(
                     "Read only read_paths and diff_paths. Score implementation 0-10. "
-                    "If score < threshold, run fix with concrete feedback, notify-summary "
-                    "(Russian), automation-advance to wait_cursor_fix with wake-minutes 5, "
-                    "then STOP. If score >= threshold, run phase-ready with --score and "
-                    "--summary (Russian). STOP immediately after phase-ready."
+                    "If score < threshold, run fix with concrete feedback and "
+                    "notify-summary (Russian), then STOP. If score >= threshold, "
+                    "run phase-ready with --score and --summary (Russian). "
+                    "STOP immediately after phase-ready."
                 ),
             )
         schedule_automation_wake(automation, 5)
@@ -2417,10 +2495,10 @@ def handle_automation_tick(state: dict[str, Any]) -> dict[str, Any]:
                 "review_implement",
                 instructions=(
                     "Read only read_paths and diff_paths. Score implementation 0-10. "
-                    "If score < threshold, run fix with concrete feedback, notify-summary "
-                    "(Russian), automation-advance to wait_cursor_fix with wake-minutes 5, "
-                    "then STOP. If score >= threshold, run phase-ready with --score and "
-                    "--summary (Russian). STOP immediately after phase-ready."
+                    "If score < threshold, run fix with concrete feedback and "
+                    "notify-summary (Russian), then STOP. If score >= threshold, "
+                    "run phase-ready with --score and --summary (Russian). "
+                    "STOP immediately after phase-ready."
                 ),
             )
         automation["stage"] = "wait_cursor_implement"
@@ -2460,10 +2538,10 @@ def handle_automation_tick(state: dict[str, Any]) -> dict[str, Any]:
                 "review_implement",
                 instructions=(
                     "Read only read_paths and diff_paths. Score implementation 0-10. "
-                    "If score < threshold, run fix with concrete feedback, notify-summary "
-                    "(Russian), automation-advance to wait_cursor_fix with wake-minutes 5, "
-                    "then STOP. If score >= threshold, run phase-ready with --score and "
-                    "--summary (Russian). STOP immediately after phase-ready."
+                    "If score < threshold, run fix with concrete feedback and "
+                    "notify-summary (Russian), then STOP. If score >= threshold, "
+                    "run phase-ready with --score and --summary (Russian). "
+                    "STOP immediately after phase-ready."
                 ),
             )
         schedule_automation_wake(automation, 5)
@@ -2695,8 +2773,6 @@ def build_parser() -> argparse.ArgumentParser:
     revise.add_argument("workflow_id")
     revise.add_argument("phase_id")
     revise.add_argument("feedback", nargs=argparse.REMAINDER)
-    revise.add_argument("--advance-stage")
-    revise.add_argument("--wake-minutes", type=int)
     revise.set_defaults(func=command_revise_plan)
 
     approve = sub.add_parser("approve-plan")
@@ -2713,8 +2789,6 @@ def build_parser() -> argparse.ArgumentParser:
     fix.add_argument("workflow_id")
     fix.add_argument("phase_id")
     fix.add_argument("feedback", nargs=argparse.REMAINDER)
-    fix.add_argument("--advance-stage")
-    fix.add_argument("--wake-minutes", type=int)
     fix.set_defaults(func=command_fix)
 
     commit = sub.add_parser("commit-phase")
