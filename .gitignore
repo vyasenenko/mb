@@ -36,7 +36,6 @@ out/
 # IDE / editor
 .vscode/
 .idea/
-.cursor/
 .codex-workflow/
 *.iml
 *.ipr
